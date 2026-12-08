@@ -1,0 +1,10 @@
+# color 90 220 255
+# glow
+# one block of the hit point bar
+# 4 vertices, 2 triangles (made by make_game_models.py)
+v -0.0900 -0.0450 0.0000
+v 0.0900 -0.0450 0.0000
+v 0.0900 0.0450 0.0000
+v -0.0900 0.0450 0.0000
+f 4 3 2
+f 4 2 1

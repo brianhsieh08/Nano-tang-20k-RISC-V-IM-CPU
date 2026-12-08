@@ -1,0 +1,7 @@
+# the colours of moon.obj (made by make_game_models.py)
+
+newmtl g
+Kd 0.690 0.690 0.729
+
+newmtl d
+Kd 0.494 0.494 0.549

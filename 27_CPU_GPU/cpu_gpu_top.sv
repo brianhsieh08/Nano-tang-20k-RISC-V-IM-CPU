@@ -12,7 +12,7 @@
 //    fb_line            .../rtl/gpu3d/fb_line.sv           (unchanged)
 //    vdp_video/video_timing/vdp_core, dvi_tx, tmds_encoder
 //                       .../rtl/vdp, .../rtl/gowin           (unchanged)
-//    sdram_ctrl         .../rtl/vdp/sdram_ctrl.sv          (unchanged, 27 MHz)
+//    sdram_ctrl         .../rtl/vdp/sdram_ctrl.sv          (unchanged, 63 MHz)
 //    cpu_gpu_clocks     27_CPU_GPU/cpu_gpu_clocks.sv        (new)
 //    sdram_arb_rr       27_CPU_GPU/sdram_arb_rr.sv          (new)
 //    cpu_mem_adapter    27_CPU_GPU/cpu_mem_adapter.sv       (new)
@@ -42,7 +42,7 @@
 //    loader for that power cycle, and S1 resets everything.
 //
 //  CLOCK / RESET
-//    clk_sys  27.0 MHz : CPU, GPU command + register logic, arbiter, SDRAM
+//    clk_sys  63.0 MHz : CPU, GPU command + register logic, arbiter, SDRAM
 //                        controller, UART, line composer (system side).
 //    clk_pix  25.2 MHz : video timing, TMDS encoder, line buffer read side.
 //    clk_ser 126.0 MHz : TMDS serialiser only.
@@ -57,9 +57,15 @@ module cpu_gpu_top #(
     parameter          INIT_FILE    = "27_CPU_GPU/software/boot_stub.hex",
     parameter logic [31:0] RESET_MTVEC = 32'h0000_0100,
     parameter int      BUF_WORDS    = 4,     // 1 disables the read-ahead line
+    // 1 = the CPU fetches instructions straight from the cache (2 cycles on a
+    // hit instead of 6). 0 = every fetch goes through the CPU's SDRAM adapter.
+    parameter bit      FAST_FETCH   = 1'b1,
     // 1 = UART-loader boot: the CPU waits in reset for a verified image.
     // 0 = boot straight from INIT_FILE, as the previous integration did.
-    parameter logic    HOLD_CPU_UNTIL_LOADED = 1'b1
+    parameter logic    HOLD_CPU_UNTIL_LOADED = 1'b1,
+    // Baud rate of the second serial port (ard_rx / ard_tx). 500000 is exact
+    // on both sides: 63 MHz / 126 here, and 16 MHz / 32 on an ATmega.
+    parameter int      ARD_BAUD     = 500_000
 ) (
     // ---- board ----
     input  logic        clk,          // 27 MHz oscillator, pin 4
@@ -67,6 +73,10 @@ module cpu_gpu_top #(
     input  logic        button_n,     // active low button, CPU GPIO input
     output logic        uart_tx,      // pin 69
     input  logic        uart_rx,      // pin 70
+    // Second serial port for an external host (e.g. an Arduino). 3.3 V pins:
+    // a 5 V transmitter must go through a divider or level shifter.
+    input  logic        ard_rx,       // host TX -> FPGA
+    output logic        ard_tx,       // FPGA -> host RX
     output logic [5:0]  led,          // active low
 
     // ---- HDMI / DVI (GPU owns the display pipeline) ----
@@ -147,7 +157,8 @@ module cpu_gpu_top #(
     logic        cpu_sdram_ready;
     logic        cpu_sdram_we;
     logic [22:0] cpu_sdram_addr;
-    logic [7:0]  cpu_sdram_wdata;
+    logic [31:0] cpu_sdram_wdata;   // a whole store, in its byte lanes
+    logic [3:0]  cpu_sdram_wmask;   // the byte lanes it covers
     logic        cpu_sdram_done;
     logic [31:0] cpu_sdram_rdata;
 
@@ -162,9 +173,16 @@ module cpu_gpu_top #(
 
     logic        button_pressed;
 
+    // direct instruction-fetch port: CPU <-> cache
+    logic [22:0] cpu_fetch_addr;
+    logic        cpu_fetch_hit;
+    logic [31:0] cpu_fetch_rdata;
+
     CPU #(
         .INIT_FILE  (INIT_FILE),
-        .RESET_MTVEC(RESET_MTVEC)
+        .RESET_MTVEC(RESET_MTVEC),
+        .FAST_FETCH (FAST_FETCH && (BUF_WORDS > 1)),
+        .SDRAM_WORD_WRITES(1'b1)     // a store is one SDRAM write, not one per byte
     ) u_cpu (
         .clk          (clk_sys),
         .reset        (cpu_reset),
@@ -178,16 +196,21 @@ module cpu_gpu_top #(
         .sdram_mem_ready (cpu_sdram_ready),
         .sdram_mem_we    (cpu_sdram_we),
         .sdram_mem_addr  (cpu_sdram_addr),
-        .sdram_mem_wdata (cpu_sdram_wdata),
+        .sdram_mem_wdata (),         // byte-at-a-time form, not used here
+        .sdram_mem_wdata32(cpu_sdram_wdata),
+        .sdram_mem_wmask (cpu_sdram_wmask),
         .sdram_mem_done  (cpu_sdram_done),
         .sdram_mem_rdata (cpu_sdram_rdata),
+        .fetch_addr      (cpu_fetch_addr),
+        .fetch_hit       (cpu_fetch_hit),
+        .fetch_rdata     (cpu_fetch_rdata),
         .video_fb_base   (cpu_video_fb_base),
         .video_enable    (cpu_video_enable),
         .video_display_valid(1'b1),
         .gpio_input      (button_pressed)
     );
 
-    // The system domain runs directly from the 27 MHz board oscillator.
+    // 20_UART/uart_tx.sv defaults to CLK_HZ = 27 MHz; on clk_sys it must be 63.
     // The transmitter is shared between the CPU and the program loader. The
     // loader only transmits its reply while the CPU is still in reset, so the
     // priority mux cannot lose CPU output; loader_tx_start already includes
@@ -200,7 +223,7 @@ module cpu_gpu_top #(
     assign uart_data  = loader_tx_pending ? loader_tx_data : cpu_uart_data;
 
     uart_transmitter #(
-        .CLK_HZ (27_000_000),
+        .CLK_HZ (63_000_000),
         .BAUD   (115_200)
     ) u_uart_tx (
         .clk    (clk_sys),
@@ -211,9 +234,10 @@ module cpu_gpu_top #(
         .busy   (uart_busy)
     );
 
-    // 270_000 cycles at 27 MHz keeps the debounce interval near 10 ms.
+    // 26_physical_pins/button_input.sv de-bounced 270_000 cycles at 27 MHz;
+    // 630_000 keeps the same ~10 ms at 63 MHz.
     button_input #(
-        .DEBOUNCE_CYCLES(270_000)
+        .DEBOUNCE_CYCLES(630_000)
     ) u_button (
         .clk           (clk_sys),
         .reset         (rst_sys),
@@ -228,9 +252,13 @@ module cpu_gpu_top #(
     logic       uart_rx_valid;
     logic       uart_rx_pop;
     logic       uart_rx_overrun;
+    logic [15:0] uart_rx_level;
 
-    uart_rx #(
-        .CLK_HZ(27_000_000),
+    // Buffered receiver (512-byte queue): bytes that arrive while the CPU is
+    // busy are kept instead of overwritten. Same data/valid/pop interface as
+    // the bare uart_rx, so the loader and the register window are unchanged.
+    uart_rx_fifo #(
+        .CLK_HZ(63_000_000),
         .BAUD  (115_200)
     ) u_uart_rx (
         .clk     (clk_sys),
@@ -239,7 +267,47 @@ module cpu_gpu_top #(
         .data    (uart_rx_data),
         .valid   (uart_rx_valid),
         .pop     (uart_rx_pop),
-        .overrun (uart_rx_overrun)
+        .overrun (uart_rx_overrun),
+        .level   (uart_rx_level)
+    );
+
+    // ==================================================================
+    // 3a. Second serial port: external host (Arduino) <-> CPU
+    // ==================================================================
+    // Its own pins, so it never contends with the USB bridge on pins 69/70,
+    // and its own 4096-byte receive queue. The CPU reads and writes it through
+    // ARD_* registers in cpu_gpu_mmio.sv; the program loader does not use it.
+    logic [7:0]  ard_rx_data;
+    logic        ard_rx_valid, ard_rx_pop, ard_rx_overrun;
+    logic [15:0] ard_rx_level;
+    logic        ard_tx_start, ard_tx_busy;
+    logic [7:0]  ard_tx_data;
+
+    uart_rx_fifo #(
+        .CLK_HZ(63_000_000),
+        .BAUD  (ARD_BAUD),
+        .DEPTH (4096)        // ~80 ms of nonstop data at 500 kbaud (2 BSRAM blocks)
+    ) u_ard_rx (
+        .clk     (clk_sys),
+        .rst     (rst_sys),
+        .rx      (ard_rx),
+        .data    (ard_rx_data),
+        .valid   (ard_rx_valid),
+        .pop     (ard_rx_pop),
+        .overrun (ard_rx_overrun),
+        .level   (ard_rx_level)
+    );
+
+    uart_transmitter #(
+        .CLK_HZ (63_000_000),
+        .BAUD   (ARD_BAUD)
+    ) u_ard_tx (
+        .clk    (clk_sys),
+        .rst    (rst_sys),
+        .data_in(ard_tx_data),
+        .start  (ard_tx_start),
+        .tx     (ard_tx),
+        .busy   (ard_tx_busy)
     );
 
     // ==================================================================
@@ -255,9 +323,7 @@ module cpu_gpu_top #(
     logic [8:0]  ldr_len;
     logic        mmio_rx_pop;
 
-    program_loader #(
-        .TIMEOUT_CYCLES(5_400_000) // 200 ms at 27 MHz
-    ) u_loader (
+    program_loader u_loader (
         .clk            (clk_sys),
         .rst            (rst_sys),
         .rx_data        (uart_rx_data),
@@ -308,11 +374,16 @@ module cpu_gpu_top #(
     ) u_mem (
         .clk        (clk_sys),
         .rst        (rst_sys),
+        .flush      (cpu_reset),   // empty the cache while a program is loaded
+        .fetch_addr  (cpu_fetch_addr),
+        .fetch_hit   (cpu_fetch_hit),
+        .fetch_rdata (cpu_fetch_rdata),
         .req        (cpu_sdram_req),
         .req_ready  (cpu_sdram_ready),
         .we         (cpu_sdram_we),
         .addr       (cpu_sdram_addr),
         .wdata      (cpu_sdram_wdata),
+        .wmask      (cpu_sdram_wmask),
         .done       (cpu_sdram_done),
         .rdata      (cpu_sdram_rdata),
         .mem_req    (c_req),
@@ -372,7 +443,16 @@ module cpu_gpu_top #(
         .rx_valid       (uart_rx_valid),
         .rx_pop         (mmio_rx_pop),
         .rx_data        (uart_rx_data),
-        .rx_overrun     (uart_rx_overrun)
+        .rx_overrun     (uart_rx_overrun),
+        .rx_level       (uart_rx_level),
+        .ard_rx_valid   (ard_rx_valid),
+        .ard_rx_pop     (ard_rx_pop),
+        .ard_rx_data    (ard_rx_data),
+        .ard_rx_overrun (ard_rx_overrun),
+        .ard_rx_level   (ard_rx_level),
+        .ard_tx_start   (ard_tx_start),
+        .ard_tx_data    (ard_tx_data),
+        .ard_tx_busy    (ard_tx_busy)
     );
 
     // ==================================================================
@@ -515,7 +595,7 @@ module cpu_gpu_top #(
     );
 
     // ==================================================================
-    // 8. SDRAM: display (a) + GPU draw (b) + CPU (c) -> 27 MHz controller
+    // 8. SDRAM: display (a) + GPU draw (b) + CPU (c) -> 63 MHz controller
     // ==================================================================
     logic        mem_req, mem_we, mem_ack, mem_rvalid, mem_wnext;
     logic [20:0] mem_addr;
@@ -576,10 +656,13 @@ module cpu_gpu_top #(
         .m_wnext (mem_wnext)
     );
 
-    // Retain the upstream rd_sample = 5. Integrated CPU/GPU diagnostics pass
-    // for both single-word and four-word reads at the 27 MHz system setting.
+    // rd_sample = 5 is the only sampling point the GPU project measured as
+    // correct for burst reads at 63 MHz on this board (sdram_ctrl.sv header:
+    // "on the real board at 63 MHz only h = 5 reads a burst correctly"; it is
+    // the reset value of MCU mem_test's MEM_CFG register). It is hard-wired
+    // here because mem_test is not part of the reduced configuration.
     sdram_ctrl #(
-        .CLK_HZ(27_000_000)
+        .CLK_HZ(63_000_000)
     ) u_sdram (
         .clk        (clk_sys),
         .rst        (rst_sys),
@@ -610,8 +693,9 @@ module cpu_gpu_top #(
 
     assign IO_sdram_dq = sdram_dq_oe ? sdram_dq_out : 32'bz;
 
-    // The controller runs from the 27 MHz oscillator. This ODDR generates the
-    // inverted SDRAM clock, giving the controller its required half-cycle phase.
+    // Physical SDRAM clock: same trick as top_core.sv -- drive 0 on the rising
+    // edge and 1 on the falling edge of the PLL's phase-shifted output, which
+    // with PSDA = 0 gives the 180 degree clock the controller expects.
     ODDR u_sdram_clk (
         .D0 (1'b0),
         .D1 (1'b1),

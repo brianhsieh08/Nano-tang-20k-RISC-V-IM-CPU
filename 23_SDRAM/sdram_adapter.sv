@@ -15,13 +15,28 @@
 //   - Service asserts mem_done when the transaction completes.
 //   - mem_rdata is valid when mem_done is asserted.
 //   - Reads return an aligned 32-bit word.
-//   - Writes write exactly one byte.
+//   - Writes write exactly one byte (WORD_WRITES = 0), or the whole store in
+//     one go (WORD_WRITES = 1, see below).
 //
 // The shared service owns the physical SDRAM controller and refresh logic.
 // This adapter handles CPU access sizes and converts stores into byte writes.
+//
+// WORD_WRITES
+//   0 (default): a store is split into single-byte writes, one transaction
+//                each: SB = 1, SH = 2, SW = 4. mem_wdata carries the byte.
+//   1:           every store is ONE transaction. mem_addr is the address of
+//                the store, mem_wmask says which of the word's four byte
+//                lanes it covers and mem_wdata32 holds the data already moved
+//                into those lanes:
+//                    SB at offset 2:  mem_wmask = 0100, data in bits 23:16
+//                    SH at offset 2:  mem_wmask = 1100, data in bits 31:16
+//                    SW:              mem_wmask = 1111, data in bits 31:0
+//                The memory behind this port must be able to write several
+//                byte lanes of one word at once.
 
 module sdram_adapter #(
-    parameter logic [31:0] SDRAM_BASE = 32'h0000_1000
+    parameter logic [31:0] SDRAM_BASE = 32'h0000_1000,
+    parameter bit          WORD_WRITES = 1'b0
 ) (
     input  wire        clk,
     input  wire        reset,          // active-high system reset
@@ -44,7 +59,12 @@ module sdram_adapter #(
     output reg  [22:0] mem_addr,       // byte address relative to SDRAM_BASE
     output reg  [7:0]  mem_wdata,
     input  wire        mem_done,
-    input  wire [31:0] mem_rdata
+    input  wire [31:0] mem_rdata,
+
+    // The whole store in one piece, for WORD_WRITES = 1 (leave unconnected
+    // otherwise). Stable from mem_req until mem_done.
+    output wire [31:0] mem_wdata32,    // store data, moved into its byte lanes
+    output reg  [3:0]  mem_wmask       // byte lanes the store covers
 );
 
     localparam [1:0] ST_IDLE      = 2'd0;
@@ -64,6 +84,19 @@ module sdram_adapter #(
     // 0 means unsupported/misaligned store; otherwise 1, 2, or 4.
     reg [2:0] byte_count_q;
     reg [2:0] byte_index_q;
+
+    // The whole store in one piece (used by the memory when WORD_WRITES = 1).
+    // The low two address bits say where in the word the store starts, so the
+    // data and the lane mask are both shifted up by that many bytes.
+    assign mem_wdata32 = req_wdata_q << {req_addr_q[1:0], 3'b000};
+
+    always @* begin
+        case (req_size_q)
+            2'b00:   mem_wmask = 4'b0001 << req_addr_q[1:0];   // SB: one lane
+            2'b01:   mem_wmask = 4'b0011 << req_addr_q[1:0];   // SH: two lanes
+            default: mem_wmask = 4'b1111;                      // SW: all four
+        endcase
+    end
 
     // Format the returned aligned 32-bit word.
     // The shared service returns the complete word containing the
@@ -153,18 +186,24 @@ module sdram_adapter #(
                     // One aligned-word read returns the requested data.
                     byte_count_q <= 3'd1;
                 end else begin
-                    // The physical SDRAM service supports byte writes.
-                    // Split larger stores into individual byte writes.
+                    // How many transactions this store takes.
+                    // WORD_WRITES = 0: the memory writes one byte at a time,
+                    //   so SH is 2 byte writes and SW is 4.
+                    // WORD_WRITES = 1: the memory takes mem_wdata32 and
+                    //   mem_wmask, so every store is a single transaction.
+                    // 0 = misaligned store, which is dropped.
                     case (access_size)
                         2'b00: byte_count_q <= 3'd1; // SB
 
-                        2'b01:
-                            byte_count_q <= addr[0]
-                                ? 3'd0 : 3'd2;        // SH alignment
+                        2'b01:                        // SH alignment
+                            if (addr[0])          byte_count_q <= 3'd0;
+                            else if (WORD_WRITES) byte_count_q <= 3'd1;
+                            else                  byte_count_q <= 3'd2;
 
-                        2'b10:
-                            byte_count_q <= (addr[1:0] == 2'b00)
-                                ? 3'd4 : 3'd0;        // SW alignment
+                        2'b10:                        // SW alignment
+                            if (addr[1:0] != 2'b00) byte_count_q <= 3'd0;
+                            else if (WORD_WRITES)   byte_count_q <= 3'd1;
+                            else                    byte_count_q <= 3'd4;
 
                         default:
                             byte_count_q <= 3'd0;

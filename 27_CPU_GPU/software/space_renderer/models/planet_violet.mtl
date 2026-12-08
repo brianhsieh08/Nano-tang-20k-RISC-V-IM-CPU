@@ -1,0 +1,10 @@
+# the colours of planet_violet.obj (made by make_game_models.py)
+
+newmtl v
+Kd 0.588 0.361 0.784
+
+newmtl m
+Kd 0.431 0.243 0.627
+
+newmtl p
+Kd 0.753 0.596 0.886

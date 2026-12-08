@@ -34,6 +34,17 @@ IO_PORT "uart_tx" IO_TYPE=LVCMOS33 PULL_MODE=UP;
 IO_LOC  "uart_rx" 70;
 IO_PORT "uart_rx" IO_TYPE=LVCMOS33 PULL_MODE=UP;
 
+// ---- second serial port: external host (Arduino) ----------------------------
+// Header pins 73 and 74, next to the user-button pin 72. 3.3 V only: a 5 V
+// Arduino TX must reach pin 73 through a divider (1k series, 2k to GND) or a
+// level shifter. The pull-up keeps the input idle (high) with nothing plugged in.
+// CHECK these two against the pinout card of your board before wiring; to move
+// the port, change only the two numbers.
+IO_LOC  "ard_rx" 73;
+IO_PORT "ard_rx" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "ard_tx" 74;
+IO_PORT "ard_tx" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+
 // ---- LEDs (active low) -----------------------------------------------------
 IO_LOC  "led[0]" 15;
 IO_LOC  "led[1]" 16;

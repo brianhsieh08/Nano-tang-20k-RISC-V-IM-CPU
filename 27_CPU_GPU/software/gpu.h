@@ -54,7 +54,8 @@
 
 #define RX_ST_VALID     0x01u         /* a byte is waiting                  */
 #define RX_ST_OVERRUN   0x02u         /* queue overflowed (sticky to reset) */
-#define RX_QUEUE_DEPTH  512u          /* bytes each receive queue holds     */
+#define RX_QUEUE_DEPTH  512u          /* bytes the PC (USB) queue holds      */
+#define ARD_QUEUE_DEPTH 4096u         /* bytes the Arduino queue holds       */
 
 #define GPU_SYS_INIT    0x01u         /* SDRAM controller initialised       */
 #define GPU_SYS_PLL     0x02u         /* PLLs locked                        */
@@ -139,7 +140,7 @@ static inline void gpu_wait_idle(void)
 static inline void gpu_flush(void) { REG8(GPU_CMD_FLUSH) = 1u; }
 
 /* ---- serial input ---------------------------------------------------------
- * Both receivers queue up to 512 bytes in hardware, so the program does not
+ * The PC receiver queues 512 bytes and the Arduino one 4096, so the program does not
  * have to read a byte before the next one arrives: poll when convenient (for
  * example once per frame) and take what is there.
  *   pc_*   the USB serial port (keys typed on the PC, after the program loaded)

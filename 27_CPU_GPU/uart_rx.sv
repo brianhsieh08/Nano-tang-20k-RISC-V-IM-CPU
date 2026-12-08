@@ -38,7 +38,11 @@ module uart_rx #(
     localparam integer CLKS_PER_BIT = CLK_HZ / BAUD;
     localparam integer CLKS_HALF    = CLKS_PER_BIT / 2;
 
-    localparam logic [15:0] FULL_C = 16'(CLKS_PER_BIT);
+    // A counter loaded with N takes N + 1 clocks to reach 0 and be acted on, so the
+    // per-bit reload is one less than the bit period. (It used to be CLKS_PER_BIT,
+    // which made every bit one clock long: invisible at 546 clocks per bit, but a
+    // growing sampling error at high baud rates.)
+    localparam logic [15:0] FULL_C = 16'(CLKS_PER_BIT - 1);
     localparam logic [15:0] HALF_C = 16'(CLKS_HALF);
 
     // ------------------------------------------------------------------

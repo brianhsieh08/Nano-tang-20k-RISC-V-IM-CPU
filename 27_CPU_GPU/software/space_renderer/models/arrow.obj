@@ -1,0 +1,8 @@
+# color 255 80 60
+# glow
+# off-screen enemy arrow (points up)
+# 3 vertices, 1 triangles (made by make_game_models.py)
+v 0.0000 0.2000 0.0000
+v -0.1100 -0.1000 0.0000
+v 0.1100 -0.1000 0.0000
+f 3 2 1

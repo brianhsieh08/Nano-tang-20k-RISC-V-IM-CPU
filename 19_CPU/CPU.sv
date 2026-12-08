@@ -1,7 +1,16 @@
 
 module CPU #(
     parameter INIT_FILE = "program.hex",
-    parameter logic [31:0] RESET_MTVEC = 32'h0000_0100
+    parameter logic [31:0] RESET_MTVEC = 32'h0000_0100,
+    // 1 = fetch SDRAM instructions through the cache's direct fetch port
+    // (fetch_addr / fetch_hit / fetch_rdata). 0 = original behaviour, and the
+    // three fetch ports can be left unconnected.
+    parameter bit FAST_FETCH = 1'b0,
+    // 1 = a store to SDRAM is one transaction: the memory takes all of it at
+    // once from sdram_mem_wdata32 / sdram_mem_wmask. 0 = original behaviour:
+    // a store arrives one byte per transaction on sdram_mem_wdata (SH = 2,
+    // SW = 4), and the two new ports can be left unconnected.
+    parameter bit SDRAM_WORD_WRITES = 1'b0
 ) (
     input  logic        clk,
     input  logic        reset,
@@ -19,6 +28,15 @@ module CPU #(
     output wire [7:0]  sdram_mem_wdata,
     input  wire        sdram_mem_done,
     input  wire [31:0] sdram_mem_rdata,
+    // Whole-store form of the write data (SDRAM_WORD_WRITES = 1)
+    output wire [31:0] sdram_mem_wdata32,  // store data, moved into its byte lanes
+    output wire [3:0]  sdram_mem_wmask,    // which byte lanes of the word to write
+
+    // Direct instruction-fetch port into the SDRAM cache (FAST_FETCH = 1)
+    output wire [22:0] fetch_addr,     // PC as a byte offset from SDRAM_BASE (0x1000)
+    input  wire        fetch_hit,      // the instruction at fetch_addr is in fetch_rdata
+    input  wire [31:0] fetch_rdata,
+
     output logic [31:0] video_fb_base,
     output logic        video_enable,
     input  logic        video_display_valid,
@@ -194,6 +212,11 @@ module CPU #(
     logic bram_write_enable;
     logic sdram_req_ready;
     logic sdram_done;
+
+    // Direct fetch port: the cache looks the PC up every cycle.
+    logic fetch_from_cache;
+    logic fetch_lookup;
+    assign fetch_addr = 23'(pc_out - 32'h0000_1000);
     
     assign sdram_address_sel = (memory_address >= 32'h0000_1000) && (memory_address <= 32'h0080_0FFF);
     assign mmio_sel         = (memory_address[31:28] == 4'h1);
@@ -245,7 +268,7 @@ module CPU #(
             memory_read_data = 32'd0;
 
         else if (sdram_address_sel)
-            memory_read_data = sdram_rdata;
+            memory_read_data = fetch_from_cache ? fetch_rdata : sdram_rdata;
 
         else
             memory_read_data = ram_read_data;
@@ -539,7 +562,9 @@ module CPU #(
         csr_addr_valid &&
         !csr_addr_read_only;
 
-    control_fsm control_fsm_inst (
+    control_fsm #(
+        .FAST_FETCH(FAST_FETCH)
+    ) control_fsm_inst (
         .clk(clk),
         .rst(reset),
 
@@ -600,7 +625,11 @@ module CPU #(
 
         .sdram_address_sel(sdram_address_sel),
         .sdram_req_ready(sdram_req_ready),
-        .sdram_done(sdram_done)
+        .sdram_done(sdram_done),
+
+        .fetch_hit(FAST_FETCH && fetch_hit),
+        .fetch_from_cache(fetch_from_cache),
+        .fetch_lookup(fetch_lookup)
     );
 
     // =====================================================
@@ -677,10 +706,11 @@ module CPU #(
     // 21. SDRAM expansion
     // =====================================================
 
-    assign sdram_req = sdram_address_sel && (mem_read_enable || mem_write_enable);
+    assign sdram_req = sdram_address_sel && (mem_read_enable || mem_write_enable) && !fetch_lookup;
 
     sdram_adapter #(
-        .SDRAM_BASE(32'h0000_1000)
+        .SDRAM_BASE(32'h0000_1000),
+        .WORD_WRITES(SDRAM_WORD_WRITES)
     ) sdram_adapter_inst (
         .clk           (clk),
         .reset         (reset),
@@ -703,7 +733,9 @@ module CPU #(
         .mem_addr      (sdram_mem_addr),
         .mem_wdata     (sdram_mem_wdata),
         .mem_done      (sdram_mem_done),
-        .mem_rdata     (sdram_mem_rdata)
+        .mem_rdata     (sdram_mem_rdata),
+        .mem_wdata32   (sdram_mem_wdata32),
+        .mem_wmask     (sdram_mem_wmask)
     );
 
     // =====================================================

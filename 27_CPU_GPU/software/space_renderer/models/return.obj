@@ -1,0 +1,14 @@
+# color 255 170 50
+# glow
+# turn-around sign (points to the battle)
+# 6 vertices, 4 triangles (made by make_game_models.py)
+v 0.0000 0.2000 0.0000
+v -0.3000 -0.0200 0.0000
+v -0.3000 -0.1200 0.0000
+v 0.0000 0.1000 0.0000
+v 0.3000 -0.1200 0.0000
+v 0.3000 -0.0200 0.0000
+f 4 3 2
+f 4 2 1
+f 6 5 4
+f 6 4 1

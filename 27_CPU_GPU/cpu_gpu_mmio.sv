@@ -41,8 +41,17 @@
 //                              dropping a word.
 //    +0x014  GPU_CMD_FLUSH W   write bit0 = 1 to flush the GPU FIFO and this
 //                              module's partially assembled command word.
-//    +0x100  UART_RX_DATA  R   pop one received byte (use lbu).
-//    +0x104  UART_RX_STATUS R  bit0 byte available, bit1 overrun.
+//    +0x100  UART_RX_DATA  R   pop one received byte (use lbu). Bytes are queued
+//                              (512 deep, uart_rx_fifo.sv) and come out in order.
+//    +0x104  UART_RX_STATUS R  bit0 byte available, bit1 overrun (a byte was
+//                              dropped because the queue was full; sticky until
+//                              reset), [31:16] number of unread bytes.
+//    +0x110  ARD_RX_DATA   R   second serial port (external host, e.g. an
+//                              Arduino): pop one received byte. Same queue.
+//    +0x114  ARD_RX_STATUS R   same layout as UART_RX_STATUS, for that port.
+//    +0x118  ARD_TX_DATA   W   send one byte to the external host. Dropped if
+//                              the transmitter is busy: poll ARD_TX_STATUS.
+//    +0x11C  ARD_TX_STATUS R   bit0 transmitter busy.
 //
 //  Byte-lane rule: GPU_CMD uses all four lanes of a 32-bit store. Every other
 //  register acts on lane 0 only (offset +0), so `sb` and `sw` both work.
@@ -81,7 +90,19 @@ module cpu_gpu_mmio (
     input  logic        rx_valid,
     output logic        rx_pop,
     input  logic [7:0]  rx_data,
-    input  logic        rx_overrun
+    input  logic        rx_overrun,
+    input  logic [15:0] rx_level = 16'd0,       // unread bytes queued (uart_rx_fifo)
+
+    // ---- second serial port, for an external host such as an Arduino ----
+    // (defaults let testbenches that do not use the port leave it unconnected)
+    input  logic        ard_rx_valid   = 1'b0,
+    output logic        ard_rx_pop,
+    input  logic [7:0]  ard_rx_data    = 8'd0,
+    input  logic        ard_rx_overrun = 1'b0,
+    input  logic [15:0] ard_rx_level   = 16'd0,
+    output logic        ard_tx_start,           // one clock: send ard_tx_data
+    output logic [7:0]  ard_tx_data,
+    input  logic        ard_tx_busy    = 1'b0
 );
 
     // ------------------------------------------------------------------
@@ -95,6 +116,10 @@ module cpu_gpu_mmio (
     localparam logic [11:0] A_CMD_FLUSH  = 12'h014;
     localparam logic [11:0] A_RX_DATA    = 12'h100;
     localparam logic [11:0] A_RX_STATUS  = 12'h104;
+    localparam logic [11:0] A_ARD_RX_DATA   = 12'h110;
+    localparam logic [11:0] A_ARD_RX_STATUS = 12'h114;
+    localparam logic [11:0] A_ARD_TX_DATA   = 12'h118;
+    localparam logic [11:0] A_ARD_TX_STATUS = 12'h11C;
 
     localparam logic [6:0] GPU_A_STATUS = 7'h40;   // gpu.sv A_STATUS
     localparam logic [6:0] GPU_A_CMD    = 7'h30;   // gpu.sv A_CMD
@@ -148,9 +173,18 @@ module cpu_gpu_mmio (
         gpu_we    = 1'b0;
         gpu_re    = 1'b0;
         rx_pop    = 1'b0;
+        ard_rx_pop   = 1'b0;
+        ard_tx_start = 1'b0;
+        ard_tx_data  = wdata_q;
 
         if (state == S_OP) begin
             unique case (reg_idx)
+                A_ARD_TX_DATA: begin
+                    // like the CPU's own UART: a byte written while the transmitter is
+                    // busy is dropped, so software polls ARD_TX_STATUS first
+                    if (addr_q[1:0] == 2'b00 && !ard_tx_busy)
+                        ard_tx_start = 1'b1;
+                end
                 A_REG_DATA: begin
                     if (addr_q[1:0] == 2'b00 && reg_sel != GPU_A_CMD) begin
                         gpu_we    = 1'b1;
@@ -180,6 +214,9 @@ module cpu_gpu_mmio (
                 A_RX_DATA: begin
                     rx_pop   = 1'b1;
                 end
+                A_ARD_RX_DATA: begin
+                    ard_rx_pop = 1'b1;
+                end
                 default: ;
             endcase
         end
@@ -194,7 +231,10 @@ module cpu_gpu_mmio (
                                    pll_locked, sdram_init_done};
             A_REG_DATA:   rdata = {24'b0, gpu_rdata};
             A_RX_DATA:    rdata = {24'b0, rx_data};
-            A_RX_STATUS:  rdata = {30'b0, rx_overrun, rx_valid};
+            A_RX_STATUS:  rdata = {rx_level, 14'b0, rx_overrun, rx_valid};
+            A_ARD_RX_DATA:   rdata = {24'b0, ard_rx_data};
+            A_ARD_RX_STATUS: rdata = {ard_rx_level, 14'b0, ard_rx_overrun, ard_rx_valid};
+            A_ARD_TX_STATUS: rdata = {31'b0, ard_tx_busy};
             default:      rdata = 32'b0;
         endcase
     end

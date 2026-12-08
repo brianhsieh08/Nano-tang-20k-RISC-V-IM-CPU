@@ -1,0 +1,8 @@
+# color 150 170 200
+# glow
+# a dot near the ship: shows your speed
+# 3 vertices, 1 triangles (made by make_game_models.py)
+v 0.0000 0.1000 0.0000
+v -0.0900 -0.0500 0.0000
+v 0.0900 -0.0500 0.0000
+f 3 2 1

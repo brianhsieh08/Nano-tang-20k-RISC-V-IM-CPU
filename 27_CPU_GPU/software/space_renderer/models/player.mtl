@@ -1,0 +1,13 @@
+# the colours of player.obj (made by make_game_models.py)
+
+newmtl red
+Kd 0.925 0.306 0.259
+
+newmtl slate
+Kd 0.329 0.376 0.392
+
+newmtl teal
+Kd 0.494 0.804 0.706
+
+newmtl orange
+Kd 0.961 0.627 0.235

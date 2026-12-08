@@ -1,0 +1,10 @@
+# color 240 240 255
+# glow
+# one bar of a 7-segment digit (lies along x)
+# 4 vertices, 2 triangles (made by make_game_models.py)
+v -0.0850 -0.0220 0.0000
+v 0.0850 -0.0220 0.0000
+v 0.0850 0.0220 0.0000
+v -0.0850 0.0220 0.0000
+f 4 3 2
+f 4 2 1

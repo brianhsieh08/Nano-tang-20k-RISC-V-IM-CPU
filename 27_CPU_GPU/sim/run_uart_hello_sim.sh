@@ -34,7 +34,7 @@ echo "    $APP_WORDS words"
 
 echo "=== 2/3: elaborate with Verilator (BUF_WORDS=$BUF_WORDS) ==="
 verilator --binary --timing -sv -Wno-fatal -Wno-PINMISSING -Wno-WIDTH \
-    --top-module tb -GBUF_WORDS="$BUF_WORDS" \
+    --top-module tb -GBUF_WORDS="$BUF_WORDS" -GFAST_FETCH="${FAST_FETCH:-1}" \
     -GBOOT_HEX="\"$ROOT/27_CPU_GPU/software/boot_stub.hex\"" \
     -GAPP_HEX="\"$APP_HEX\"" -GAPP_WORDS="$APP_WORDS" \
     --Mdir "$OUT/obj" -o sim \

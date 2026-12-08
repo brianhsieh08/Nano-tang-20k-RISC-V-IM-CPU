@@ -103,7 +103,8 @@ module tb #(
     parameter      BOOT_HEX  = "27_CPU_GPU/software/boot_stub.hex",
     parameter      APP_HEX   = "uart_hello.hex",
     parameter int  APP_WORDS = 64,
-    parameter int  BUF_WORDS = 4
+    parameter int  BUF_WORDS = 4,
+    parameter int  FAST_FETCH = 1
 );
     localparam int          CLK_HZ   = 63_000_000;
     localparam int          BAUD     = 115_200;
@@ -130,7 +131,8 @@ module tb #(
     logic [7:0]  cpu_uart_data;
     logic        cpu_sdram_req, cpu_sdram_ready, cpu_sdram_we, cpu_sdram_done;
     logic [22:0] cpu_sdram_addr;
-    logic [7:0]  cpu_sdram_wdata;
+    logic [31:0] cpu_sdram_wdata;   // a whole store, in its byte lanes
+    logic [3:0]  cpu_sdram_wmask;   // the byte lanes it covers
     logic [31:0] cpu_sdram_rdata;
 
     logic        mem_req, mem_we, mem_ack, mem_rvalid, mem_wnext;
@@ -144,8 +146,14 @@ module tb #(
     logic [7:0]  mmio_wdata;
     logic [31:0] mmio_rdata;
 
+    // direct instruction-fetch port: CPU <-> cache
+    logic [22:0] cpu_fetch_addr;
+    logic        cpu_fetch_hit;
+    logic [31:0] cpu_fetch_rdata;
+
     CPU #(
-        .INIT_FILE(BOOT_HEX)
+        .INIT_FILE(BOOT_HEX),
+        .FAST_FETCH(FAST_FETCH != 0 && BUF_WORDS > 1), .SDRAM_WORD_WRITES(1'b1)
     ) u_cpu (
         .clk          (clk),
         .reset        (cpu_rst),
@@ -157,9 +165,12 @@ module tb #(
         .sdram_mem_ready (cpu_sdram_ready),
         .sdram_mem_we    (cpu_sdram_we),
         .sdram_mem_addr  (cpu_sdram_addr),
-        .sdram_mem_wdata (cpu_sdram_wdata),
+        .sdram_mem_wdata32(cpu_sdram_wdata), .sdram_mem_wmask(cpu_sdram_wmask),
         .sdram_mem_done  (cpu_sdram_done),
         .sdram_mem_rdata (cpu_sdram_rdata),
+        .fetch_addr      (cpu_fetch_addr),
+        .fetch_hit       (cpu_fetch_hit),
+        .fetch_rdata     (cpu_fetch_rdata),
         .video_fb_base   (),
         .video_enable    (),
         .video_display_valid(1'b1),
@@ -171,11 +182,15 @@ module tb #(
     ) u_adapter (
         .clk      (clk),
         .rst      (cpu_rst),
+        .flush    (1'b0),
+        .fetch_addr (cpu_fetch_addr),
+        .fetch_hit  (cpu_fetch_hit),
+        .fetch_rdata(cpu_fetch_rdata),
         .req      (cpu_sdram_req),
         .req_ready(cpu_sdram_ready),
         .we       (cpu_sdram_we),
         .addr     (cpu_sdram_addr),
-        .wdata    (cpu_sdram_wdata),
+        .wdata    (cpu_sdram_wdata), .wmask(cpu_sdram_wmask),
         .done     (cpu_sdram_done),
         .rdata    (cpu_sdram_rdata),
         .mem_req  (mem_req),

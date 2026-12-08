@@ -1,0 +1,7 @@
+# the colours of planet_ice.obj (made by make_game_models.py)
+
+newmtl i
+Kd 0.588 0.804 0.925
+
+newmtl w
+Kd 0.886 0.941 0.980

@@ -1,0 +1,10 @@
+# the colours of planet_red.obj (made by make_game_models.py)
+
+newmtl r
+Kd 0.808 0.361 0.235
+
+newmtl d
+Kd 0.588 0.243 0.180
+
+newmtl w
+Kd 0.941 0.918 0.894

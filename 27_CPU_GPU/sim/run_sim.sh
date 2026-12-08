@@ -64,7 +64,7 @@ echo "    boot: $BOOT_WORDS word(s), SDRAM image: $TEXT_WORDS words"
 
 echo "=== 2/3: elaborate with Verilator (BUF_WORDS=$BUF_WORDS) ==="
 verilator --binary --timing -sv -Wno-fatal -Wno-PINMISSING -Wno-WIDTH \
-    --top-module tb -GBUF_WORDS="$BUF_WORDS" \
+    --top-module tb -GBUF_WORDS="$BUF_WORDS" -GFAST_FETCH="${FAST_FETCH:-1}" \
     -GBOOT_HEX="\"$OUT/boot.hex\"" -GTEXT_HEX="\"$OUT/text.hex\"" -GTEXT_WORDS="$TEXT_WORDS" \
     --Mdir "$OUT/obj" -o sim \
     "$ROOT/19_CPU/CPU.sv" \
@@ -92,6 +92,7 @@ verilator --binary --timing -sv -Wno-fatal -Wno-PINMISSING -Wno-WIDTH \
     "$ROOT/22_M_Extension/m_division.sv" \
     "$ROOT/23_SDRAM/sdram_adapter.sv" \
     "$ROOT/third_party/tang-tiny-gpu/rtl/vdp/gpu.sv" \
+    "$ROOT/third_party/tang-tiny-gpu/rtl/vdp/tri_span.sv" \
     "$ROOT/27_CPU_GPU/sdram_arb_rr.sv" \
     "$ROOT/27_CPU_GPU/cpu_mem_adapter.sv" \
     "$ROOT/27_CPU_GPU/cpu_gpu_mmio.sv" \

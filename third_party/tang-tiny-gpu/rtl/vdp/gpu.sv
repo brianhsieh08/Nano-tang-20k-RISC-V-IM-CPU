@@ -1,3 +1,9 @@
+// MODIFIED FILE (notice required by the licence, see ../../LICENSE.txt). Changed from upstream
+// fpt/tang-tiny-gpu for the 32-bit CPU + GPU project: with GPU3D = 0, command 0x20 is now a flat-colour
+// filled 2D triangle (three integer screen-space vertices). The triangle is turned into one pixel span
+// per scan line by tri_span.sv (a local file, not upstream) and each span is written by the existing
+// rectangle writer. Every change is marked "TRI2D". Nothing changes when GPU3D = 1.
+//
 // コマンド GPU (docs/ARCHITECTURE.md の段階 M5〜M7、E1、K1・K3・K4・K5a)。コマンド FIFO から 32bit ワードのコマンドを読み、SDRAM のフレームバッファに描く
 //
 // レジスタ (0x30..0x4F。複数バイトの値はリトルエンディアン):
@@ -67,6 +73,11 @@
 //                   1 ワードに 1 セル: [5:0] R、[13:8] G、[21:16] B の倍率 (16 = 1 倍、0..63)。使い方は line_compositor.sv
 //   0x20 TRI        (GPU3D = 1 のときだけ) 三角形。[23:16] フラグ (bit0 Gouraud、bit3 Z)、[15:0] 単色。続けて頂点ごとに {y, x} (12.4)、
 //                   [{r, g, b}]、[{z}]。描き方は rtl/gpu3d/tri_engine.sv、計算の規則は tools/harness/raster.py
+//   0x20 TRI        (TRI2D, GPU3D = 0) Flat filled triangle. [15:0] colour (RGB565; [7:0] in 8bpp mode), [23:16] must be 0.
+//                   Then three words {y0, x0}, {y1, x1}, {y2, x2}: signed 16-bit integer pixel coordinates, any values.
+//                   Either winding. Zero-area triangles draw nothing. Pixels are sampled at their centres with the
+//                   top-left rule, so triangles sharing an edge leave no gap and draw no pixel twice. Only pixels inside
+//                   the CLIP rectangle (default: the whole 320x240 screen) are written. See tri_span.sv
 //   0x24 CLEAR_Z    (GPU3D = 1 のときだけ) Z バッファ (Z_BASE から 320 x 240 x 16bit) を [15:0] で塗る
 //   0x25 BEGIN_SCENE / 0x26 END_SCENE  (GPU3D = 1 のときだけ) TBR のシーン。意味は rtl/gpu3d/raster3d.sv
 //   0x21 SET_TEX / 0x28 CLUT_WRITE     (GPU3D = 1 のときだけ) テクスチャ。意味は rtl/gpu3d/raster3d.sv
@@ -217,7 +228,8 @@ module gpu #(
         S_UPLOAD_WRITE, S_LINE_STEP, S_LINE_PLOT, S_LINE_ADV,
         S_BLIT_SETUP, S_BLIT_SKIP, S_BLIT_READ, S_BLIT_WRITE, S_WAIT_LINE,
         S_ST_SETUP, S_ST_ROW, S_ST_GEN, S_ST_WRITE,
-        S_VRAM_WRITE, S_PAL_WRITE, S_PAL_HI, S_TRI_ARG, S_T3_GO, S_TRI_WAIT
+        S_VRAM_WRITE, S_PAL_WRITE, S_PAL_HI, S_TRI_ARG, S_T3_GO, S_TRI_WAIT,
+        S_TRI2D                              // TRI2D: take the next span from tri_span, or finish
     } state_t;
     state_t state, after_fetch;
 
@@ -486,11 +498,39 @@ module gpu #(
 
     assign pop = (state == S_FETCH && count != 0 && !flush);
 
+    // ---------------------------------------------------------------- TRI2D: 2D triangle (GPU3D = 0)
+    // tri_span turns the three vertices in arg0..arg2 into one span per scan line. Each span is drawn as a
+    // one-line rectangle by S_RECT_BURST, which comes back to S_TRI2D (instead of S_FETCH) while tri2d is set.
+    logic       tri2d;                     // a 2D triangle is being drawn
+    logic       ts_start, ts_busy, ts_valid, ts_ready;
+    logic [7:0] ts_y;
+    logic [8:0] ts_x0, ts_x1;
+    if (GPU3D == 0) begin : g_tri2d
+        // same condition as the OP_TRI branch of S_EXEC: a rejected head word must not start tri_span
+        assign ts_start = state == S_EXEC && op == OP_TRI && flags_raw == 8'h00;
+        assign ts_ready = state == S_TRI2D;
+        tri_span u_tri_span (
+            .clk, .rst,
+            .start(ts_start),
+            .x0(arg0[15:0]), .y0(arg0[31:16]),
+            .x1(arg1[15:0]), .y1(arg1[31:16]),
+            .x2(arg2[15:0]), .y2(arg2[31:16]),
+            .cx0, .cx1, .cy0, .cy1,
+            .busy(ts_busy),
+            .span_valid(ts_valid), .span_y(ts_y), .span_x0(ts_x0), .span_x1(ts_x1),
+            .span_ready(ts_ready)
+        );
+    end else begin : g_no_tri2d
+        assign {ts_start, ts_busy, ts_valid, ts_ready} = '0;
+        assign {ts_y, ts_x0, ts_x1} = '0;
+    end
+
     // 引数の数 (先頭ワードのあとに続くワード。UPLOAD は先頭のアドレスだけ数え、データは S_UPLOAD_WRITE で読む)
     function automatic logic [2:0] nargs(input logic [7:0] o);
         unique case (o)
             OP_STRETCH:                          return 3'd6;
             OP_BLIT:                             return 3'd4;
+            OP_TRI:                              return 3'd3;   // TRI2D (GPU3D = 0; with GPU3D = 1, S_DECODE takes TRI before this)
             OP_FILL_RECT, OP_DRAW_LINE, OP_CLIP: return 3'd2;
             OP_UPLOAD, OP_POINT, OP_VRAM_WRITE, OP_PAL_WRITE, OP_OAM_WRITE, OP_LIGHT_WRITE: return 3'd1;
             default:                             return 3'd0;
@@ -524,6 +564,7 @@ module gpu #(
             pcm_wr      <= '0;
             z_base      <= 13'h0E00;
             rect_z      <= 1'b0;
+            tri2d       <= 1'b0;
             t3_push     <= 1'b0;
             t3_go       <= 1'b0;
             tile_scroll_x <= '0;
@@ -792,8 +833,34 @@ module gpu #(
                             wait_armed  <= 1'b0;
                             state       <= S_WAIT_LINE;
                         end
+                        OP_TRI: begin
+                            // TRI2D: ts_start is high in this clock, so tri_span has the vertices from arg0..arg2
+                            // and is busy from the next clock on. (Only reached with GPU3D = 0.)
+                            if (GPU3D == 0 && flags_raw == 8'h00) begin
+                                tri2d <= 1'b1;
+                                state <= S_TRI2D;
+                            end else begin
+                                error <= 1'b1;
+                            end
+                        end
                         default: error <= 1'b1;
                     endcase
+                end
+
+                // TRI2D: draw the next span as a one-line rectangle, or finish when tri_span has no more
+                S_TRI2D: begin
+                    if (ts_valid) begin
+                        rect_z <= 1'b0;
+                        rx     <= 16'(ts_x0);
+                        ry     <= 16'(ts_y);
+                        rw     <= 16'(ts_x1) - 16'(ts_x0) + 16'd1;
+                        rh     <= 16'd1;
+                        bx0 <= cx0; bx1 <= cx1; by0 <= cy0; by1 <= cy1;
+                        state  <= S_RECT_BURST;
+                    end else if (!ts_busy) begin
+                        tri2d <= 1'b0;
+                        state <= S_FETCH;
+                    end
                 end
 
                 // VRAM_WRITE / OAM_WRITE / LIGHT_WRITE / PAL_WRITE: FIFO から読んだワードを 1 クロックで書く (PAL_WRITE は 1 ワードに 2 色)
@@ -1019,7 +1086,7 @@ module gpu #(
                         if (rw != 0 || rh != 0) begin
                             // 1 回目: 範囲を決める (rw, rh を 0 にして 2 回目以降と区別する)
                             if (rect_empty) begin
-                                state <= S_FETCH;
+                                state <= tri2d ? S_TRI2D : S_FETCH;     // TRI2D: back for the next span
                             end else begin
                                 x0_b    <= first_byte(xs[1:0], fmt8);
                                 x1_b    <= last_byte(xe[1:0], fmt8);
@@ -1045,7 +1112,7 @@ module gpu #(
                             mem_req <= 1'b0;
                             if (seg_last == w_last) begin
                                 if (y_cur == y_last) begin
-                                    state <= S_FETCH;
+                                    state <= tri2d ? S_TRI2D : S_FETCH;     // TRI2D: back for the next span
                                 end else begin
                                     y_cur <= y_cur + 8'd1;
                                     w_cur <= w_first;

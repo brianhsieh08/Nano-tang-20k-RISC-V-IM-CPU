@@ -1,5 +1,9 @@
 
-module control_fsm (
+module control_fsm #(
+    // 1 = instructions in SDRAM are first looked up through the cache's
+    // direct fetch port (fetch_hit). 0 = the original behaviour.
+    parameter bit FAST_FETCH = 1'b0
+) (
     input logic clk,
     input logic rst,
 
@@ -35,6 +39,16 @@ module control_fsm (
     input logic sdram_address_sel,
     input logic sdram_req_ready,
     input logic sdram_done,
+
+    // Direct fetch port (only used when FAST_FETCH = 1): high in the cycle
+    // after the PC was presented, if the instruction is in the cache.
+    input logic fetch_hit,
+    // High when the instruction being captured comes from the fetch port
+    // instead of the SDRAM adapter.
+    output logic fetch_from_cache,
+    // High in FETCH while the cache is doing the lookup: the CPU must not
+    // send the SDRAM adapter a request for this read.
+    output logic fetch_lookup,
 
 
     // PC and instruction fetch
@@ -90,6 +104,8 @@ localparam logic [3:0] FETCH_WAIT  = 4'b0110;
 localparam logic [3:0] MEMORY_WAIT = 4'b0111;
 localparam logic [3:0] DIV_WAIT = 4'b1000;
 localparam logic [3:0] SDRAM_WAIT = 4'b1001;
+localparam logic [3:0] FETCH_SLOW      = 4'b1010;   // FAST_FETCH only: cache missed,
+localparam logic [3:0] FETCH_SLOW_WAIT = 4'b1011;   // fetch through the SDRAM adapter
 
 
 logic [3:0] state;
@@ -143,6 +159,9 @@ always_comb begin
 
     div_start = 1'b0;
 
+    fetch_from_cache = 1'b0;
+    fetch_lookup = 1'b0;
+
     case (state)
 
         // -----------------------------------------
@@ -153,7 +172,14 @@ always_comb begin
             mem_read_enable = 1'b1;
             access_size = 2'b10;       // Full word
 
-            if (sdram_address_sel && sdram_req_ready)
+            if (FAST_FETCH && sdram_address_sel) begin
+                // The cache is looking the PC up right now through its
+                // fetch port. Don't send a request to the SDRAM adapter:
+                // FETCH_WAIT sees whether it was a hit.
+                fetch_lookup = 1'b1;
+                next_state = FETCH_WAIT;
+            end
+            else if (sdram_address_sel && sdram_req_ready)
                 next_state = FETCH_WAIT;
             else if (sdram_address_sel && !sdram_req_ready)
                 next_state = FETCH;
@@ -171,7 +197,15 @@ always_comb begin
         FETCH_WAIT: begin
             mem_addr_sel = 1'b0;       // Keep selecting PC
 
-            if (!sdram_address_sel || sdram_done) begin
+            if (FAST_FETCH && sdram_address_sel && !fetch_hit) begin
+                // Not in the cache: fetch it the long way.
+                next_state = FETCH_SLOW;
+            end
+            else if (!sdram_address_sel || sdram_done ||
+                     (FAST_FETCH && fetch_hit)) begin
+                // (with FAST_FETCH an SDRAM instruction only gets here on a hit)
+                fetch_from_cache = FAST_FETCH && sdram_address_sel;
+
                 ir_write_enable = 1'b1;
 
                 // Save the instruction's original address
@@ -193,6 +227,50 @@ always_comb begin
                 // SDRAM instruction is not ready yet.
                 // Keep IR, MAR, and PC unchanged.
                 next_state = FETCH_WAIT;
+            end
+        end
+
+        // -----------------------------------------
+        // FETCH_SLOW / FETCH_SLOW_WAIT (FAST_FETCH only)
+        // The instruction was not in the cache. These are
+        // the original FETCH / FETCH_WAIT for an SDRAM
+        // address: request it through the SDRAM adapter
+        // (which also fills the cache line) and wait.
+        // -----------------------------------------
+        FETCH_SLOW: begin
+            mem_addr_sel = 1'b0;       // PC
+            mem_read_enable = 1'b1;
+            access_size = 2'b10;       // Full word
+
+            if (sdram_req_ready)
+                next_state = FETCH_SLOW_WAIT;
+            else
+                next_state = FETCH_SLOW;
+        end
+
+        FETCH_SLOW_WAIT: begin
+            mem_addr_sel = 1'b0;       // Keep selecting PC
+
+            if (sdram_done) begin
+                ir_write_enable = 1'b1;
+
+                // Save the instruction's original address
+                mar_write_enable = 1'b1;
+                mar_src_sel = 1'b0;    // PC
+
+                // ALU = PC + 4
+                alu_a_sel = 2'b00;     // PC
+                alu_b_sel = 2'b10;     // Constant 4
+                alu_ctrl = 4'd0;       // ADD
+
+                alu_out_reg_write_enable = 1'b1;
+                pc_source_sel = 1'b0;  // ALU result
+                pc_enable = 1'b1;
+
+                next_state = DECODE;
+            end
+            else begin
+                next_state = FETCH_SLOW_WAIT;
             end
         end
 
