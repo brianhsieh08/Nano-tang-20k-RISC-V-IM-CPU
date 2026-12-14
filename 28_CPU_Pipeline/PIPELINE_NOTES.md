@@ -38,8 +38,10 @@ without rebuilding. Assembly/linking for project 27's board targets the same
 base address.
 
 Memory-block constraints (same as project 27): SDRAM controller `sdram_ctrl`
-(63 MHz) with the 4-client `sdram_arb_rr`; client `c` is the CPU's cache
-adapter, client `d` is the loader, `a`/`b` idle. `cpu_mem_adapter` holds the
+(63 MHz) with the 4-client `sdram_arb_rr`; client `a` is the display scanout
+(`fb_line` reading the bitmap framebuffer), client `c` is the CPU's cache
+adapter, client `d` is the loader, client `b` is idle (reserved for the GPU).
+`cpu_mem_adapter` holds the
 instruction word as well as the line cache, so the fast fetch port
 (`fetch_addr` / `fetch_hit` / `fetch_rdata`) reads SDRAM through the cache.
 On a fetch miss, the cache adapter does a line fill (`BUF_WORDS` = 4 words, set
@@ -47,9 +49,11 @@ On a fetch miss, the cache adapter does a line fill (`BUF_WORDS` = 4 words, set
 fetch into the FIFO while the line fills. Data loads/stores use the existing
 `Mem_stall` FSM and the adapter's normal port.
 
-All RTL is read with `read_verilog -sv` (not slang): the project 27
-`cpu_gpu_clocks.sv` / `gowin_prims.sv` primitives set `rPLL` parameters via
-`defparam`-style parameters, which slang rejects.
+All RTL is read with `yosys -m slang` (`read_slang --std 1800-2017`), same as
+project 27's build: the tang-tiny-gpu display files (e.g. `tmds_encoder.sv`)
+use SystemVerilog sized casts that yosys's built-in `read_verilog -sv` rejects.
+Slang is stricter about declaration order, so the SDRAM handshake signals in
+`cpu_pipeline.sv` are declared at the top of the fetch section.
 
 ### Verification
 - Integrated pipeline smoke test passed (`tb_smoke.sv`).
@@ -61,9 +65,18 @@ All RTL is read with `read_verilog -sv` (not slang): the project 27
   store-then-load-use-then-branch sequence; `SDRAM[0..3] = 5050 100 5051 5051`
   after 1107 cycles with 11 cache line fills.
 - Verilator lint completed with zero errors.
-- Bitstream builds cleanly (`CPU_pipeline_build.sh`).
+- Display chain test passed (`tb_display.sv`): `fb_line` issues 160-word line
+  reads on client `a` at `fb_base*256 + line*256`; a framebuffer full of
+  0xF800 shows as red pixels (`layer_ctrl=01`) and as background black when
+  the bitmap is disabled (`layer_ctrl=00`). The CPU's legacy display MMIO
+  (`0x1000_0010` base, `0x1000_0014` enable) drives `fb_line`'s base and
+  `layer_ctrl`; base is converted from byte address to 256-word units
+  (`(base - 0x1000) >> 10`; the framebuffer base must be 1 KiB aligned
+  (fb_line works in 256-word units, so the low 10 address bits are dropped).
+- Bitstream builds cleanly (`CPU_pipeline_build.sh`): 9624 LUT4 (46%),
+  3520 DFF (22%), 17/46 BSRAM (36%).
 
-Run all four testbenches with `cd 28_CPU_Pipeline && RUN=1 ./build.sh`.
+Run all five testbenches with `cd 28_CPU_Pipeline && RUN=1 ./build.sh`.
 
 ### Fetch-path notes (SDRAM-backed)
 - `fetch_pause = mem_stall_busy`: a MEM-stage SDRAM access owns the cache

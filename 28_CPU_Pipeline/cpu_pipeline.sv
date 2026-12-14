@@ -132,6 +132,10 @@ module CPU_pipeline #(
                                 (if_fill_state == IF_WAIT);   // owns SDRAM request port
     wire         if_in_req    = (if_fill_state == IF_REQ);
 
+    // Declared early: used by the fetch front-end before the SDRAM blocks below.
+    logic mem_stall_busy, sdram_req_int, mem_capture;
+    logic sdram_req_ready, sdram_done;
+
     // While a MEM-stage SDRAM access owns the adapter's normal port, the cache
     // RAMs are indexed by that access and the fetch probe is invalid; hold the
     // fetch pointer and ignore the stale probe result on the cycle it clears.
@@ -764,7 +768,6 @@ module CPU_pipeline #(
     end
 
     // SDRAM adapter (instruction-fetch line fills + MEM-stage accesses)
-    logic sdram_req_ready, sdram_done;
 
     // The adapter has one request port: a MEM-stage access (Mem_stall) owns it
     // whenever a cache line fill is not in progress; a fetch fill (if_fill_sel)
@@ -864,7 +867,6 @@ module CPU_pipeline #(
 
     // Memstall implementation
 
-    logic mem_stall_busy, sdram_req_int, mem_capture;
     wire  mem_access_mem = exmem_valid && (exmem_mem_read || exmem_mem_write);
 
     Mem_stall mem_stall_inst (

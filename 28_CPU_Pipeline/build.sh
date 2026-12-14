@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Build (and optionally run) the 28_CPU_Pipeline testbenches with Verilator.
 #
-#   ./build.sh                       # build all three TBs
+#   ./build.sh                       # build all five TBs
 #   ./build.sh full                  # build only tb_full   (whole-pipeline test)
 #   ./build.sh smoke                 # build only tb_smoke
 #   ./build.sh mem_stall             # build only tb_mem_stall
+#   ./build.sh sdram_fetch           # build only tb_sdram_fetch (SDRAM program)
+#   ./build.sh display               # build only tb_display (HDMI scanout chain)
 #   RUN=1 ./build.sh                 # build, then run each
 #
 #   HEX=/path/to/prog.hex RUN=1 ./build.sh full      # run a custom program on tb_full
@@ -69,11 +71,19 @@ run() {
 }
 
 targets=("$@")
-[[ ${#targets[@]} -eq 0 ]] && targets=(full smoke mem_stall sdram_fetch)
+[[ ${#targets[@]} -eq 0 ]] && targets=(full smoke mem_stall sdram_fetch display)
 
 # Extra RTL for the SDRAM-fetch test: the cache adapter and the behavioural
 # SDRAM model from project 27's sim directory.
 SDRAM_SRC=("$HERE/cpu_mem_adapter.sv" "$ROOT/27_CPU_GPU/sim/sdram_contract_model.sv")
+
+# Extra RTL for the display test: the shared fb_line / vdp_video chain.
+DISPLAY_SRC=(
+    "$ROOT/third_party/tang-tiny-gpu/rtl/gpu3d/fb_line.sv"
+    "$ROOT/third_party/tang-tiny-gpu/rtl/vdp/video_timing.sv"
+    "$ROOT/third_party/tang-tiny-gpu/rtl/vdp/vdp_core.sv"
+    "$ROOT/third_party/tang-tiny-gpu/rtl/vdp/vdp_video.sv"
+)
 
 for t in "${targets[@]}"; do
     case "$t" in
@@ -89,8 +99,10 @@ for t in "${targets[@]}"; do
             build mem_stall tb_mem_stall "$HERE/tb_mem_stall.sv" ;;
         sdram_fetch)
             build sdram_fetch tb_sdram_fetch "$HERE/tb_sdram_fetch.sv" "${SDRAM_SRC[@]}" ;;
+        display)
+            build display tb_display "$HERE/tb_display.sv" "${DISPLAY_SRC[@]}" ;;
         *)
-            echo "ERROR: unknown target '$t' (choose: full | smoke | mem_stall | sdram_fetch)" >&2; exit 1 ;;
+            echo "ERROR: unknown target '$t' (choose: full | smoke | mem_stall | sdram_fetch | display)" >&2; exit 1 ;;
     esac
     [[ "$RUN" == "1" ]] && run "$t"
 done

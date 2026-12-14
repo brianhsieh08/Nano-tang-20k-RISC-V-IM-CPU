@@ -2,7 +2,8 @@
 //  pipeline_top.sv -- Tang Nano 20K board top for the 5-stage pipelined CPU
 //                     (28_CPU_Pipeline/cpu_pipeline.sv), SDRAM-loaded
 // ----------------------------------------------------------------------------
-//  Same boot flow as 27_CPU_GPU/cpu_gpu_top.sv, without the GPU/HDMI:
+//  Same boot flow as 27_CPU_GPU/cpu_gpu_top.sv, without the GPU (the display
+//  chain is the same fb_line -> vdp_video -> dvi_tx the GPU top uses):
 //    * The internal BRAM holds only a one-instruction jump stub
 //      (boot_stub.hex: jal x0, 0x0008_0000).
 //    * The CPU is held in reset until program_loader has received an image
@@ -14,8 +15,9 @@
 //      (fetch_addr / fetch_hit / fetch_rdata); a miss makes the CPU rewind
 //      its fetch PC and request a line fill on its normal SDRAM port.
 //    * There is one SDRAM controller (sdram_ctrl, 63 MHz, 4-client
-//      round-robin arbiter). Client c = CPU (cache line fills + data),
-//      client d = program loader, clients a/b idle.
+//      round-robin arbiter). Client a = display scanout (fb_line, reading a
+//      320x240 bitmap framebuffer), client c = CPU (cache line fills + data),
+//      client d = program loader, client b idle (reserved for the GPU).
 //
 //  USAGE (same as project 27):
 //    1. Build:   bash 28_CPU_Pipeline/CPU_pipeline_build.sh
@@ -38,6 +40,12 @@ module pipeline_top #(
     output wire        uart_tx,    // 115200 baud
     input  wire        uart_rx,
     output wire [5:0]  led,        // active low
+
+    // HDMI / DVI output (640x480@60, 25.2 MHz pixel clock)
+    output logic        tmds_clk_p,
+    output logic        tmds_clk_n,
+    output logic [2:0]  tmds_d_p,
+    output logic [2:0]  tmds_d_n,
 
     // SDRAM (in-package, 64 Mbit)
     output wire        O_sdram_clk,
@@ -104,11 +112,10 @@ module pipeline_top #(
     logic        cpu_sdram_done;
     logic [31:0] cpu_sdram_rdata;
 
-    // Legacy display MMIO is not wired to anything in this design.
-    /* verilator lint_off UNUSEDSIGNAL */
+    // Legacy display MMIO (cpu_pipeline decodes it): 0x1000_0010 = framebuffer
+    // base (byte address, 1 KiB aligned), 0x1000_0014 bit0 = enable.
     logic [31:0] cpu_video_fb_base;
     logic        cpu_video_enable;
-    /* verilator lint_on UNUSEDSIGNAL */
 
     logic        button_pressed;
 
@@ -289,7 +296,98 @@ module pipeline_top #(
     );
 
     // ======================================================================
-    // 5. SDRAM: loader (d) + CPU (c) -> 63 MHz controller (a, b idle)
+    // 4c. Display: fb_line (bitmap layer) -> vdp_video timing -> dvi_tx
+    //     Same chain as 27_CPU_GPU/cpu_gpu_top.sv, driven by the CPU's legacy
+    //     display MMIO instead of the GPU registers. The framebuffer is a
+    //     320x240 16-bit (RGB565-ish) chunky bitmap in SDRAM, doubled to
+    //     640x480@60 on the HDMI port; SDRAM reads go out on client "a".
+    // ======================================================================
+    logic        fb_req;
+    logic [20:0] fb_addr;
+    logic [8:0]  fb_len;
+    logic        fb_ack;
+    logic        fb_rvalid;
+    logic        mark_toggle_unused;
+
+    logic [10:0] vx;
+    logic [9:0]  vy;
+    logic [23:0] fb_rgb;
+    logic [7:0]  vid_r, vid_g, vid_b;
+    logic        vid_de, vid_hs, vid_vs;
+
+    // cpu_video_fb_base is a byte address in the CPU's SDRAM window
+    // (0x1000 .. 0x7EBE80). fb_line wants 256-word units from word 0.
+    logic        video_base_valid;
+    logic [31:0] disp_base_bytes;
+    logic [12:0] disp_fb_base;
+    assign video_base_valid = (cpu_video_fb_base >= 32'h0000_1000) &&
+                              (cpu_video_fb_base <= 32'h007E_BC00) &&
+                              (cpu_video_fb_base[9:0] == 10'd0);
+    assign disp_base_bytes = cpu_video_fb_base - 32'h0000_1000;
+    assign disp_fb_base    = video_base_valid ? disp_base_bytes[22:10] : 13'd0;
+
+    fb_line u_fb_line (
+        .clk_sys        (clk_sys),
+        .rst_sys        (rst_sys),
+        .fb_base        (disp_fb_base),
+        .base_latched   (),
+        .bg_color       (16'h0000),
+        .layer_ctrl     (cpu_video_enable ? 2'b01 : 2'b00),   // bitmap on/off
+        .bitmap_key     (16'h0000),
+        .mark_req       (1'b0),
+        .mark_toggle    (mark_toggle_unused),
+        .line_start     (),
+        .line_num       (),
+        .mem_req        (fb_req),
+        .mem_addr       (fb_addr),
+        .mem_len        (fb_len),
+        .mem_ack        (fb_ack),
+        .mem_rvalid     (fb_rvalid),
+        .mem_rdata      (mem_rdata32),
+        .underflow_count(),
+        .clk_pix        (clk_pix),
+        .rst_pix        (rst_pix),
+        .x              (vx),
+        .y              (vy),
+        .rgb            (fb_rgb)
+    );
+
+    /* verilator lint_off PINMISSING */
+    vdp_video u_video (
+        .clk_pix (clk_pix),
+        .rst     (rst_pix),
+        .freeze  (1'b0),
+        .fb_en   (1'b1),
+        .fb_rgb  (fb_rgb),
+        .x       (vx),
+        .y       (vy),
+        .r       (vid_r),
+        .g       (vid_g),
+        .b       (vid_b),
+        .de      (vid_de),
+        .hsync   (vid_hs),
+        .vsync   (vid_vs)
+    );
+    /* verilator lint_on PINMISSING */
+
+    dvi_tx u_dvi (
+        .clk_pix   (clk_pix),
+        .clk_ser   (clk_ser),
+        .rst       (rst_pix),
+        .r         (vid_r),
+        .g         (vid_g),
+        .b         (vid_b),
+        .de        (vid_de),
+        .hsync     (vid_hs),
+        .vsync     (vid_vs),
+        .tmds_clk_p(tmds_clk_p),
+        .tmds_clk_n(tmds_clk_n),
+        .tmds_d_p  (tmds_d_p),
+        .tmds_d_n  (tmds_d_n)
+    );
+
+    // ======================================================================
+    // 5. SDRAM: display (a) + loader (d) + CPU (c) -> 63 MHz controller (b idle)
     // ======================================================================
     logic        mem_req, mem_we, mem_ack, mem_rvalid, mem_wnext;
     logic [20:0] mem_addr;
@@ -304,14 +402,14 @@ module pipeline_top #(
     sdram_arb_rr u_arb (
         .clk     (clk_sys),
         .rst     (rst_sys),
-        .a_req   (1'b0),
+        .a_req   (fb_req),
         .a_we    (1'b0),
-        .a_addr  (21'd0),
+        .a_addr  (fb_addr),
         .a_wdata (32'd0),
         .a_wmask (4'd0),
-        .a_len   (9'd0),
-        .a_ack   (),
-        .a_rvalid(),
+        .a_len   (fb_len),
+        .a_ack   (fb_ack),
+        .a_rvalid(fb_rvalid),
         .a_wnext (),
         .b_req   (1'b0),
         .b_we    (1'b0),
@@ -400,7 +498,7 @@ module pipeline_top #(
     // ======================================================================
     assign led = ~{
         button_pressed,     // led[5] CPU GPIO button pressed
-        1'b0,               // led[4] unused (no display in this top)
+        cpu_video_enable,   // led[4] display (framebuffer scanout) enabled
         app_ready,          // led[3] image verified, CPU released
         ~loader_fault,      // led[2] on = last transfer rejected
         sdram_init_done,    // led[1] SDRAM initialisation finished
@@ -409,8 +507,8 @@ module pipeline_top #(
 
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_ok;
-    assign unused_ok = &{1'b0, clk_pix, clk_ser, rst_pix, cpu_result,
-                         cpu_video_fb_base, cpu_video_enable,
+    assign unused_ok = &{1'b0, cpu_result,
+                         mark_toggle_unused,
                          uart_rx_overrun, uart_rx_level,
                          mmio_req, mmio_we, mmio_addr, mmio_wdata,
                          mem_rvalid, mem_wnext};

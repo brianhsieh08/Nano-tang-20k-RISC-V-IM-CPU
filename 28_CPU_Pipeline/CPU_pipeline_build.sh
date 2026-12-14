@@ -47,7 +47,7 @@ fi
 echo "      boot stub: $STUB_HEX"
 
 echo "[2/4] Synthesis (yosys)"
-# Explicit RTL allowlist (no video path in this top).
+# Explicit RTL allowlist (CPU, memory path and the shared display chain).
 FILES="$(printf '%s ' \
   '28_CPU_Pipeline/cpu_pipeline.sv' \
   '28_CPU_Pipeline/pipeline_top.sv' \
@@ -74,10 +74,16 @@ FILES="$(printf '%s ' \
   './27_CPU_GPU/uart_rx_fifo.sv' \
   './27_CPU_GPU/program_loader.sv' \
   './third_party/tang-tiny-gpu/rtl/vdp/sdram_ctrl.sv' \
+  './third_party/tang-tiny-gpu/rtl/gpu3d/fb_line.sv' \
+  './third_party/tang-tiny-gpu/rtl/vdp/video_timing.sv' \
+  './third_party/tang-tiny-gpu/rtl/vdp/vdp_core.sv' \
+  './third_party/tang-tiny-gpu/rtl/vdp/vdp_video.sv' \
+  './third_party/tang-tiny-gpu/rtl/vdp/tmds_encoder.sv' \
+  './third_party/tang-tiny-gpu/rtl/gowin/dvi_tx.sv' \
   './third_party/tang-tiny-gpu/rtl/gowin/blackbox/gowin_prims.sv' \
 )"
 
-yosys -p "read_verilog -sv $FILES; synth_gowin -family gw2a -nolutram -top pipeline_top -json $BUILD_DIR/pipeline.json" \
+yosys -m slang -p "read_slang --std 1800-2017 --top pipeline_top $FILES; synth_gowin -family gw2a -nolutram -top pipeline_top -json $BUILD_DIR/pipeline.json" \
     > "$BUILD_DIR/synth.log" 2>&1 || { tail -40 "$BUILD_DIR/synth.log"; exit 1; }
 echo "      ok: $BUILD_DIR/pipeline.json"
 
