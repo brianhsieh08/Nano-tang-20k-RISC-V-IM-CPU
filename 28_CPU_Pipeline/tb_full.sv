@@ -8,6 +8,12 @@
 //   x30 = 2  -> a test failed; gp (x3) holds the failing test number
 // ---------------------------------------------------------------------------
 `timescale 1ns/1ps
+
+// Program image. Override at build time with -DINIT_FILE_PATH (see build.sh HEX=).
+`ifndef INIT_FILE_PATH
+  `define INIT_FILE_PATH "prog_full.hex"
+`endif
+
 module tb;
     `include "prog_full_defs.svh"
 
@@ -41,7 +47,7 @@ module tb;
     logic        gpio_input = 1'b0;
 
     CPU_pipeline #(
-        .INIT_FILE("/Users/brianhsieh/Documents/03-Projects/systemverilog-learning/32_bit_multi_cycle_CPU/28_CPU_Pipeline/prog_full.hex")
+        .INIT_FILE(`INIT_FILE_PATH)
     ) dut (
         .clk(clk), .reset(reset),
         .result(result),

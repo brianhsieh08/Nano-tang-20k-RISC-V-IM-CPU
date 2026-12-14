@@ -9,6 +9,12 @@
 // Expected: x1=5 x2=7 x3=12 x4=24 x5=100 x6=24 x7=29 x8=0(skipped) x9=1
 // ---------------------------------------------------------------------------
 `timescale 1ns/1ps
+
+// Program image. Override at build time (see build.sh SMOKE_HEX=...):
+`ifndef INIT_FILE_PATH
+  `define INIT_FILE_PATH "prog_smoke.hex"
+`endif
+
 module tb;
     logic clk = 0;
     always #5 clk = ~clk;
@@ -38,7 +44,7 @@ module tb;
     logic        gpio_input = 1'b0;
 
     CPU_pipeline #(
-        .INIT_FILE("/Users/brianhsieh/Documents/03-Projects/systemverilog-learning/32_bit_multi_cycle_CPU/28_CPU_Pipeline/prog_smoke.hex")
+        .INIT_FILE(`INIT_FILE_PATH)
     ) dut (
         .clk(clk), .reset(reset),
         .result(result),
