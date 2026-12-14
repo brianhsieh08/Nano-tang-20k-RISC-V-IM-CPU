@@ -70,9 +70,12 @@ FILES="$(printf '%s ' \
   './26_physical_pins/button_input.sv' \
   './27_CPU_GPU/cpu_gpu_clocks.sv' \
   './27_CPU_GPU/sdram_arb_rr.sv' \
+  './27_CPU_GPU/cpu_gpu_mmio.sv' \
   './27_CPU_GPU/uart_rx.sv' \
   './27_CPU_GPU/uart_rx_fifo.sv' \
   './27_CPU_GPU/program_loader.sv' \
+  './third_party/tang-tiny-gpu/rtl/vdp/gpu.sv' \
+  './third_party/tang-tiny-gpu/rtl/vdp/tri_span.sv' \
   './third_party/tang-tiny-gpu/rtl/vdp/sdram_ctrl.sv' \
   './third_party/tang-tiny-gpu/rtl/gpu3d/fb_line.sv' \
   './third_party/tang-tiny-gpu/rtl/vdp/video_timing.sv' \

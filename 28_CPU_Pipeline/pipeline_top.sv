@@ -2,8 +2,8 @@
 //  pipeline_top.sv -- Tang Nano 20K board top for the 5-stage pipelined CPU
 //                     (28_CPU_Pipeline/cpu_pipeline.sv), SDRAM-loaded
 // ----------------------------------------------------------------------------
-//  Same boot flow as 27_CPU_GPU/cpu_gpu_top.sv, without the GPU (the display
-//  chain is the same fb_line -> vdp_video -> dvi_tx the GPU top uses):
+//  Same boot flow and GPU/display block as 27_CPU_GPU/cpu_gpu_top.sv, with the
+//  5-stage pipelined CPU in place of the single-cycle CPU:
 //    * The internal BRAM holds only a one-instruction jump stub
 //      (boot_stub.hex: jal x0, 0x0008_0000).
 //    * The CPU is held in reset until program_loader has received an image
@@ -14,10 +14,19 @@
 //      cpu_mem_adapter: a hit is served in one cycle on the fetch port
 //      (fetch_addr / fetch_hit / fetch_rdata); a miss makes the CPU rewind
 //      its fetch PC and request a line fill on its normal SDRAM port.
+//    * CPU registers 0x0080_0000..0x0080_0FFF (same window as project 27) go
+//      through cpu_mem_adapter's mmio port to cpu_gpu_mmio: GPU command word
+//      (GPU_CMD), GPU byte registers via GPU_REG_SEL/GPU_REG_DATA, status and
+//      the UART RX data/status registers. The CPU's own 0x1000_00xx MMIO (UART
+//      TX, GPIO button, legacy display) is handled inside cpu_pipeline.
+//    * The GPU (reduced 2D configuration, GPU3D = 0) is wired exactly as in 27:
+//      commands come from cpu_gpu_mmio (ext_*), drawing memory traffic goes
+//      out on SDRAM arbiter client b, and its layer registers configure the
+//      fb_line scanout on client a.
 //    * There is one SDRAM controller (sdram_ctrl, 63 MHz, 4-client
-//      round-robin arbiter). Client a = display scanout (fb_line, reading a
-//      320x240 bitmap framebuffer), client c = CPU (cache line fills + data),
-//      client d = program loader, client b idle (reserved for the GPU).
+//      round-robin arbiter). Client a = display scanout (fb_line reading the
+//      GPU-configured bitmap framebuffer), client b = GPU draw traffic,
+//      client c = CPU (cache line fills + data), client d = program loader.
 //
 //  USAGE (same as project 27):
 //    1. Build:   bash 28_CPU_Pipeline/CPU_pipeline_build.sh
@@ -236,7 +245,12 @@ module pipeline_top #(
         .fault          (loader_fault)
     );
 
-    assign uart_rx_pop = loader_rx_pop;
+    // uart_rx_fifo has two consumers: the loader while it is receiving an
+    // image, and the CPU's UART_RX_DATA register (via cpu_gpu_mmio) afterwards.
+    // The loader only pops in its receive states and the CPU is in reset until
+    // the loader is finished, so the two can never pop the same byte.
+    logic mmio_rx_pop;
+    assign uart_rx_pop = loader_rx_pop | mmio_rx_pop;
 
     // ======================================================================
     // 4. CPU memory path: cache adapter -> SDRAM client "c"
@@ -250,16 +264,16 @@ module pipeline_top #(
     logic        c_ack;
     logic        c_rvalid;
 
-    // No MMIO register window in this top: the CPU's own MMIO (UART / GPIO /
-    // legacy display) is handled inside cpu_pipeline, so the adapter's mmio
-    // port is a zero-wait stub.
+    // Register window: CPU addresses 0x0080_0000..0x0080_0FFF are decoded by
+    // cpu_mem_adapter (same window as project 27) and land on cpu_gpu_mmio,
+    // which drives the GPU registers/command FIFO and the status/legacy UART
+    // registers. The CPU's own MMIO (0x1000_00xx: UART data, GPIO, legacy
+    // display) is still handled inside cpu_pipeline.
     logic        mmio_req, mmio_we;
     logic [11:0] mmio_addr;
     logic [7:0]  mmio_wdata;
-
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic [31:0] mmio_rdata_unused;
-    /* verilator lint_on UNUSEDSIGNAL */
+    logic        mmio_done;
+    logic [31:0] mmio_rdata;
 
     cpu_mem_adapter #(
         .BUF_WORDS(BUF_WORDS)
@@ -291,16 +305,118 @@ module pipeline_top #(
         .mmio_we    (mmio_we),
         .mmio_addr  (mmio_addr),
         .mmio_wdata (mmio_wdata),
-        .mmio_done  (1'b1),
-        .mmio_rdata (mmio_rdata_unused)
+        .mmio_done  (mmio_done),
+        .mmio_rdata (mmio_rdata)
     );
 
     // ======================================================================
+    // 4b. GPU register block + GPU (reduced 2D configuration, GPU3D = 0)
+    //     cpu_gpu_mmio, gpu and tri_span are used verbatim from project 27.
+    // ======================================================================
+    logic [6:0]  gpu_addr;
+    logic [7:0]  gpu_wdata;
+    logic        gpu_we;
+    logic        gpu_re;
+    logic [7:0]  gpu_rdata;
+
+    logic        cmd_valid;
+    logic [31:0] cmd_word;
+    logic        cmd_ready;
+
+    logic        g_req, g_we, g_ack, g_wnext, g_rvalid;
+    logic [20:0] g_addr;
+    logic [31:0] g_wdata;
+    logic [3:0]  g_wmask;
+    logic [8:0]  g_len;
+
+    logic [12:0] gpu_fb_base;
+    logic        base_latched;
+    logic [15:0] bg_color;
+    logic [5:0]  layer_ctrl;
+    logic [15:0] bitmap_key;
+    logic        mark_req;
+    logic        line_start;
+    logic [7:0]  line_num;
+    logic [7:0]  underflow_count;
+
+    cpu_gpu_mmio u_mmio (
+        .clk            (clk_sys),
+        .rst            (rst_sys),
+        .req            (mmio_req),
+        .done           (mmio_done),
+        .we             (mmio_we),
+        .addr           (mmio_addr),
+        .wdata          (mmio_wdata),
+        .rdata          (mmio_rdata),
+        .gpu_addr       (gpu_addr),
+        .gpu_wdata      (gpu_wdata),
+        .gpu_we         (gpu_we),
+        .gpu_re         (gpu_re),
+        .gpu_rdata      (gpu_rdata),
+        .cmd_valid      (cmd_valid),
+        .cmd_word       (cmd_word),
+        .cmd_ready      (cmd_ready),
+        .sdram_init_done(sdram_init_done),
+        .pll_locked     (pll_locked),
+        .app_ready      (app_ready),
+        .loader_fault   (loader_fault),
+        .underflow      (underflow_count),
+        .rx_valid       (uart_rx_valid),
+        .rx_pop         (mmio_rx_pop),
+        .rx_data        (uart_rx_data),
+        .rx_overrun     (uart_rx_overrun),
+        .rx_level       (uart_rx_level),
+        // Second serial port (ARD) is not wired in this top: the pins are
+        // not in constraints/pipeline_top.cst. Inputs use the module defaults.
+        .ard_rx_pop     (),
+        .ard_tx_start   (),
+        .ard_tx_data    ()
+    );
+
+    // Same "ports left open" note as 27_CPU_GPU/cpu_gpu_top.sv: the open
+    // outputs belong to the parts of the GPU that are not in this
+    // configuration (tile / sprite / palette / audio / 3D outputs consumed by
+    // the excluded line_compositor / audio_out / raster3d), plus GPU_STATUS
+    // READY; layer_ctrl[5:2] carries the non-bitmap layer enables.
+    /* verilator lint_off PINMISSING */
+    gpu u_gpu (
+        .clk       (clk_sys),
+        .rst       (rst_sys),
+        .addr      (gpu_addr),
+        .wdata     (gpu_wdata),
+        .we        (gpu_we),
+        .re        (gpu_re),
+        .rdata     (gpu_rdata),
+        .ext_valid (cmd_valid),
+        .ext_word  (cmd_word),
+        .ext_ready (cmd_ready),
+        .mem_req   (g_req),
+        .mem_we    (g_we),
+        .mem_addr  (g_addr),
+        .mem_wdata (g_wdata),
+        .mem_wmask (g_wmask),
+        .mem_len   (g_len),
+        .mem_ack   (g_ack),
+        .mem_wnext (g_wnext),
+        .mem_rvalid(g_rvalid),
+        .mem_rdata (mem_rdata32),
+        .fb_base   (gpu_fb_base),
+        .base_latched(base_latched),
+        .bg_color  (bg_color),
+        .layer_ctrl(layer_ctrl),
+        .bitmap_key(bitmap_key),
+        .mark_req  (mark_req),
+        .line_start(line_start),
+        .line_num  (line_num),
+        .t3_busy   (1'b0),
+        .t3_error  (1'b0)
+    );
+    /* verilator lint_on PINMISSING */
+
+    // ======================================================================
     // 4c. Display: fb_line (bitmap layer) -> vdp_video timing -> dvi_tx
-    //     Same chain as 27_CPU_GPU/cpu_gpu_top.sv, driven by the CPU's legacy
-    //     display MMIO instead of the GPU registers. The framebuffer is a
-    //     320x240 16-bit (RGB565-ish) chunky bitmap in SDRAM, doubled to
-    //     640x480@60 on the HDMI port; SDRAM reads go out on client "a".
+    //     Same chain as 27_CPU_GPU/cpu_gpu_top.sv, configured by the GPU's
+    //     layer registers (base / bg color / layer_ctrl / key / mark).
     // ======================================================================
     logic        fb_req;
     logic [20:0] fb_addr;
@@ -315,36 +431,25 @@ module pipeline_top #(
     logic [7:0]  vid_r, vid_g, vid_b;
     logic        vid_de, vid_hs, vid_vs;
 
-    // cpu_video_fb_base is a byte address in the CPU's SDRAM window
-    // (0x1000 .. 0x7EBE80). fb_line wants 256-word units from word 0.
-    logic        video_base_valid;
-    logic [31:0] disp_base_bytes;
-    logic [12:0] disp_fb_base;
-    assign video_base_valid = (cpu_video_fb_base >= 32'h0000_1000) &&
-                              (cpu_video_fb_base <= 32'h007E_BC00) &&
-                              (cpu_video_fb_base[9:0] == 10'd0);
-    assign disp_base_bytes = cpu_video_fb_base - 32'h0000_1000;
-    assign disp_fb_base    = video_base_valid ? disp_base_bytes[22:10] : 13'd0;
-
     fb_line u_fb_line (
         .clk_sys        (clk_sys),
         .rst_sys        (rst_sys),
-        .fb_base        (disp_fb_base),
-        .base_latched   (),
-        .bg_color       (16'h0000),
-        .layer_ctrl     (cpu_video_enable ? 2'b01 : 2'b00),   // bitmap on/off
-        .bitmap_key     (16'h0000),
-        .mark_req       (1'b0),
+        .fb_base        (gpu_fb_base),
+        .base_latched   (base_latched),
+        .bg_color       (bg_color),
+        .layer_ctrl     (layer_ctrl[1:0]),
+        .bitmap_key     (bitmap_key),
+        .mark_req       (mark_req),
         .mark_toggle    (mark_toggle_unused),
-        .line_start     (),
-        .line_num       (),
+        .line_start     (line_start),
+        .line_num       (line_num),
         .mem_req        (fb_req),
         .mem_addr       (fb_addr),
         .mem_len        (fb_len),
         .mem_ack        (fb_ack),
         .mem_rvalid     (fb_rvalid),
         .mem_rdata      (mem_rdata32),
-        .underflow_count(),
+        .underflow_count(underflow_count),
         .clk_pix        (clk_pix),
         .rst_pix        (rst_pix),
         .x              (vx),
@@ -387,7 +492,7 @@ module pipeline_top #(
     );
 
     // ======================================================================
-    // 5. SDRAM: display (a) + loader (d) + CPU (c) -> 63 MHz controller (b idle)
+    // 5. SDRAM: display (a) + GPU (b) + CPU (c) + loader (d) -> 63 MHz controller
     // ======================================================================
     logic        mem_req, mem_we, mem_ack, mem_rvalid, mem_wnext;
     logic [20:0] mem_addr;
@@ -411,15 +516,15 @@ module pipeline_top #(
         .a_ack   (fb_ack),
         .a_rvalid(fb_rvalid),
         .a_wnext (),
-        .b_req   (1'b0),
-        .b_we    (1'b0),
-        .b_addr  (21'd0),
-        .b_wdata (32'd0),
-        .b_wmask (4'd0),
-        .b_len   (9'd0),
-        .b_ack   (),
-        .b_rvalid(),
-        .b_wnext (),
+        .b_req   (g_req),
+        .b_we    (g_we),
+        .b_addr  (g_addr),
+        .b_wdata (g_wdata),
+        .b_wmask (g_wmask),
+        .b_len   (g_len),
+        .b_ack   (g_ack),
+        .b_rvalid(g_rvalid),
+        .b_wnext (g_wnext),
         .c_req   (c_req),
         .c_we    (c_we),
         .c_addr  (c_addr),
@@ -498,7 +603,7 @@ module pipeline_top #(
     // ======================================================================
     assign led = ~{
         button_pressed,     // led[5] CPU GPIO button pressed
-        cpu_video_enable,   // led[4] display (framebuffer scanout) enabled
+        |layer_ctrl[1:0],   // led[4] GPU layer_ctrl enables the bitmap layer
         app_ready,          // led[3] image verified, CPU released
         ~loader_fault,      // led[2] on = last transfer rejected
         sdram_init_done,    // led[1] SDRAM initialisation finished
@@ -508,9 +613,9 @@ module pipeline_top #(
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_ok;
     assign unused_ok = &{1'b0, cpu_result,
+                         cpu_video_fb_base, cpu_video_enable,
+                         layer_ctrl[5:2],
                          mark_toggle_unused,
-                         uart_rx_overrun, uart_rx_level,
-                         mmio_req, mmio_we, mmio_addr, mmio_wdata,
                          mem_rvalid, mem_wnext};
     /* verilator lint_on UNUSEDSIGNAL */
 

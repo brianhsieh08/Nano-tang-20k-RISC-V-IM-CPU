@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Build (and optionally run) the 28_CPU_Pipeline testbenches with Verilator.
 #
-#   ./build.sh                       # build all five TBs
+#   ./build.sh                       # build all six TBs
 #   ./build.sh full                  # build only tb_full   (whole-pipeline test)
 #   ./build.sh smoke                 # build only tb_smoke
 #   ./build.sh mem_stall             # build only tb_mem_stall
 #   ./build.sh sdram_fetch           # build only tb_sdram_fetch (SDRAM program)
 #   ./build.sh display               # build only tb_display (HDMI scanout chain)
+#   ./build.sh gpu_mmio              # build only tb_gpu_mmio (GPU registers + display)
 #   RUN=1 ./build.sh                 # build, then run each
 #
 #   HEX=/path/to/prog.hex RUN=1 ./build.sh full      # run a custom program on tb_full
@@ -71,7 +72,7 @@ run() {
 }
 
 targets=("$@")
-[[ ${#targets[@]} -eq 0 ]] && targets=(full smoke mem_stall sdram_fetch display)
+[[ ${#targets[@]} -eq 0 ]] && targets=(full smoke mem_stall sdram_fetch display gpu_mmio)
 
 # Extra RTL for the SDRAM-fetch test: the cache adapter and the behavioural
 # SDRAM model from project 27's sim directory.
@@ -101,8 +102,14 @@ for t in "${targets[@]}"; do
             build sdram_fetch tb_sdram_fetch "$HERE/tb_sdram_fetch.sv" "${SDRAM_SRC[@]}" ;;
         display)
             build display tb_display "$HERE/tb_display.sv" "${DISPLAY_SRC[@]}" ;;
+        gpu_mmio)
+            build gpu_mmio tb_gpu_mmio "$HERE/tb_gpu_mmio.sv" \
+                "$ROOT/27_CPU_GPU/cpu_gpu_mmio.sv" \
+                "$ROOT/third_party/tang-tiny-gpu/rtl/vdp/gpu.sv" \
+                "$ROOT/third_party/tang-tiny-gpu/rtl/vdp/tri_span.sv" \
+                "${DISPLAY_SRC[@]}" ;;
         *)
-            echo "ERROR: unknown target '$t' (choose: full | smoke | mem_stall | sdram_fetch | display)" >&2; exit 1 ;;
+            echo "ERROR: unknown target '$t' (choose: full | smoke | mem_stall | sdram_fetch | display | gpu_mmio)" >&2; exit 1 ;;
     esac
     [[ "$RUN" == "1" ]] && run "$t"
 done

@@ -39,8 +39,8 @@ base address.
 
 Memory-block constraints (same as project 27): SDRAM controller `sdram_ctrl`
 (63 MHz) with the 4-client `sdram_arb_rr`; client `a` is the display scanout
-(`fb_line` reading the bitmap framebuffer), client `c` is the CPU's cache
-adapter, client `d` is the loader, client `b` is idle (reserved for the GPU).
+(`fb_line` reading the bitmap framebuffer), client `b` is GPU draw traffic,
+client `c` is the CPU's cache adapter, client `d` is the loader.
 `cpu_mem_adapter` holds the
 instruction word as well as the line cache, so the fast fetch port
 (`fetch_addr` / `fetch_hit` / `fetch_rdata`) reads SDRAM through the cache.
@@ -55,6 +55,27 @@ use SystemVerilog sized casts that yosys's built-in `read_verilog -sv` rejects.
 Slang is stricter about declaration order, so the SDRAM handshake signals in
 `cpu_pipeline.sv` are declared at the top of the fetch section.
 
+### GPU integration (same GPU block as project 27)
+`27_CPU_GPU/cpu_gpu_mmio.sv`, `third_party/tang-tiny-gpu/rtl/vdp/gpu.sv`
+(reduced 2D configuration, `GPU3D = 0`) and `tri_span.sv` are used verbatim.
+CPU addresses `0x0080_0000..0x0080_0FFF` are decoded as MMIO by
+`cpu_mem_adapter` (its `mmio_*` port, the same window project 27 uses) and go
+to `cpu_gpu_mmio`: `GPU_CMD` (+0x000, word, four byte lanes), `GPU_STATUS`
+(+0x004), `GPU_REG_SEL` (+0x00C) / `GPU_REG_DATA` (+0x010), `SYS_STATUS`
+(+0x008), `CMD_FLUSH` (+0x014), `UART_RX_DATA`/`UART_RX_STATUS`
+(+0x100/+0x104). The FIFO command interface drives the GPU's
+`ext_valid`/`ext_word`, the GPU answers on arbiter client `b`, and the GPU's
+layer registers (`fb_base`, `bg_color`, `layer_ctrl`, `bitmap_key`, `mark`)
+now configure `fb_line` directly, exactly as in `27_CPU_GPU/cpu_gpu_top.sv`.
+The pipeline CPU's legacy display registers (`0x1000_0010` base,
+`0x1000_0014` enable) are still writable but no longer drive the display:
+the GPU owns it (use project 27's `software/gpu.h` register/command calls).
+The second serial port (ARD) of `cpu_gpu_mmio` is not wired (pins are not in
+constraints); the UART RX data path is shared between loader and CPU by
+OR-ing their pop requests into `uart_rx_fifo`.
+SWAP commands wait for `fb_line` to latch the new `fb_base` (`base_latched`),
+same handshake as project 27.
+
 ### Verification
 - Integrated pipeline smoke test passed (`tb_smoke.sv`).
 - Full ISA/conformance test passed (`tb_full.sv`: 257 checks, RV32I+M incl.
@@ -65,18 +86,21 @@ Slang is stricter about declaration order, so the SDRAM handshake signals in
   store-then-load-use-then-branch sequence; `SDRAM[0..3] = 5050 100 5051 5051`
   after 1107 cycles with 11 cache line fills.
 - Verilator lint completed with zero errors.
-- Display chain test passed (`tb_display.sv`): `fb_line` issues 160-word line
-  reads on client `a` at `fb_base*256 + line*256`; a framebuffer full of
-  0xF800 shows as red pixels (`layer_ctrl=01`) and as background black when
-  the bitmap is disabled (`layer_ctrl=00`). The CPU's legacy display MMIO
-  (`0x1000_0010` base, `0x1000_0014` enable) drives `fb_line`'s base and
-  `layer_ctrl`; base is converted from byte address to 256-word units
-  (`(base - 0x1000) >> 10`; the framebuffer base must be 1 KiB aligned
-  (fb_line works in 256-word units, so the low 10 address bits are dropped).
-- Bitstream builds cleanly (`CPU_pipeline_build.sh`): 9624 LUT4 (46%),
-  3520 DFF (22%), 17/46 BSRAM (36%).
+- Display chain test passed (`tb_display.sv`): drives `fb_line` directly with
+  constants (fb_base, layer_ctrl): 160-word line reads on client `a` at
+  `fb_base*256 + line*256`; 0xF800 framebuffer shows as red pixels
+  (`layer_ctrl=01`) and as black with the bitmap disabled (`layer_ctrl=00`).
+- GPU integration test passed (`tb_gpu_mmio.sv`): CPU-window writes reach
+  `cpu_gpu_mmio`, GPU byte registers read back, a CLEAR command word pushed
+  through `GPU_CMD` fills the 320x240 framebuffer at the draw base with
+  0xF800, and `fb_line`/`vdp_video` scan it out at the GPU-set `fb_base`
+  (red pixel at (200,120) on screen). 10 checks.
+- Bitstream builds cleanly (`CPU_pipeline_build.sh`): 15668 LUT4 (75%),
+  5764 DFF (37%), 21/46 BSRAM (45%); post-PnR post-route fmax `clk_sys`
+  63.03 MHz (target 63 MHz, marginal) and `clk_pix` 98.88 MHz (target 25.2).
 
-Run all five testbenches with `cd 28_CPU_Pipeline && RUN=1 ./build.sh`.
+Run all six testbenches with `cd 28_CPU_Pipeline && RUN=1 ./build.sh`
+(or one: `RUN=1 ./build.sh gpu_mmio`).
 
 ### Fetch-path notes (SDRAM-backed)
 - `fetch_pause = mem_stall_busy`: a MEM-stage SDRAM access owns the cache
