@@ -129,8 +129,13 @@ python3 27_CPU_GPU/tools/send_program.py app.hex -p /dev/cu.usbserial-XXXX
 
 build for pipeline version
 
-
-
+```bash
+#1.
+./28_CPU_Pipeline/CPU_pipeline_build.sh                           this build it on ur computer
+#2.
+openFPGALoader -b tangnano20k 28_CPU_Pipeline/build/pipeline.fs     this program it thru the board
+#3. still working on this part making memory load  
+```
 
 
 Applications link at `0x0008_0000`; BRAM holds only a jump stub into SDRAM. `27_CPU_GPU/software/uart_hello/` is a minimal working image. [GPU_extension.md](GPU_extension.md) section 11 documents the wire format and reply codes.
