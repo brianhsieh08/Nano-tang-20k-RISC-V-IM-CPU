@@ -127,6 +127,12 @@ openFPGALoader -b tangnano20k 27_CPU_GPU/build/cpu_gpu.fs
 python3 27_CPU_GPU/tools/send_program.py app.hex -p /dev/cu.usbserial-XXXX
 ```
 
+build for pipeline version
+
+
+
+
+
 Applications link at `0x0008_0000`; BRAM holds only a jump stub into SDRAM. `27_CPU_GPU/software/uart_hello/` is a minimal working image. [GPU_extension.md](GPU_extension.md) section 11 documents the wire format and reply codes.
 
 ## Repository layout
@@ -139,24 +145,13 @@ Applications link at `0x0008_0000`; BRAM holds only a jump stub into SDRAM. `27_
 | `23_SDRAM/`–`25_framebuffer/` | Earlier standalone SDRAM, video, and framebuffer work |
 | `26_physical_pins/` | Button input and debouncing |
 | `27_CPU_GPU/` | Integrated CPU–GPU system: top, clocks, adapters, arbiter, loader, software, simulation, build |
+| `28_CPU_Pipeline/` | big upgrade toward pipeline instead of single execution multi cycle |
 | `third_party/tang-tiny-gpu/` | Vendored upstream GPU subset and license |
 | `software/` | Earlier bare-metal programs and CPU tests |
 | `build.sh`, `run.sh` | Earlier CPU-only build and firmware flow |
 | `ISA.md`, `architecture.md`, `GPU_extension.md` | ISA, architecture, and integration documentation |
 
 ## Verification and future work
-
-Module-level testbenches sit beside their RTL, and three integrated simulations pass: the CPU and GPU path, the UART loader end to end, and a small application running on the real CPU from SDRAM. Those simulations, not synthesis or programming, are the current functional evidence.
-
-Current priorities:
-
-- Validate UART loading, real SDRAM operation, and CPU boot from a loaded image on the board.
-- Verify HDMI/DVI output on a physical display.
-- Add timing constraints and establish closure at the operating clocks.
-- Test GPU commands and CPU–GPU interaction under real workloads.
-- Expand instruction-level regression testing, including division and remainder.
-- Revalidate and extend graphics applications on the integrated system.
-
----
+Probably more optimisation, and code simplification, right now it lwk looks kinda messy.
 
 This is an ongoing hardware-development and learning project. The implementation is RISC-V-inspired, and its supported behaviour is limited to what [ISA.md](ISA.md) documents.
