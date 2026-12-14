@@ -6,6 +6,9 @@
 //  peripherals: PLL, 27 MHz main clock, sdram_service/sdram.v, 4 KiB BRAM,
 //  24_HDMI video, 25_framebuffer, uart_transmitter, button_input.
 //
+//  Basically copy and paste, but cahnged a few wire mapping from the original CPU to the new pipeline version
+//  This I did use AI lol since it does a better job at not messing up the variable wiring name.
+//
 //  CPU_pipeline replaces the multi-cycle core: same SDRAM/UART/video/gpio
 //  interface, plus its own fetch port and wider SDRAM write signals, which
 //  are unused here (tied off below).
