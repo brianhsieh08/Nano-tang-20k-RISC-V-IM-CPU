@@ -16,6 +16,25 @@ Each stage handles a different part of instruction execution, allowing multiple 
 - THIS WAS SO HARD, I AM A NOOB :(
   but it seems to work now?
 
+### FPGA build (Tang Nano 20K)
+
+`28_CPU_Pipeline/pipeline_top.sv` is the board top: a copy of `19_CPU/cpu_fpga_top.sv`
+with the multi-cycle CPU replaced by `CPU_pipeline` (same SDRAM/UART/video/gpio
+interface; the pipeline's extra fetch and wide-write ports are tied off). The pin
+constraints are `28_CPU_Pipeline/constraints/pipeline_top.cst`, copied unchanged
+from `cpu_fpga_top.cst`.
+
+```
+./28_CPU_Pipeline/CPU_pipeline_build.sh          # builds build/pipeline.fs, does not flash
+openFPGALoader -b tangnano20k 28_CPU_Pipeline/build/pipeline.fs
+```
+
+The program image is baked into the CPU's internal 4 KiB BRAM at synthesis time
+(`INIT_FILE`), defaulting to `prog_full.hex`; override with `HEX=my.hex`. There is
+no UART program-loader path for this core yet — to change the program, rebuild the
+bitstream. All RTL is read with `read_verilog -sv` (not slang): `gowin_hdmi_pll.sv`
+sets `rPLL` primitive parameters via `defparam`, which slang rejects.
+
 ### Verification
 - Integrated pipeline smoke test passed.
 - Forwarding, load-use hazards, memory operations, and branch flushing verified.
