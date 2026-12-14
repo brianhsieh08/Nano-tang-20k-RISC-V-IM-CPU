@@ -130,11 +130,15 @@ python3 27_CPU_GPU/tools/send_program.py app.hex -p /dev/cu.usbserial-XXXX
 build for pipeline version
 
 ```bash
-#1.
-./28_CPU_Pipeline/CPU_pipeline_build.sh                           this build it on ur computer
-#2.
-openFPGALoader -b tangnano20k 28_CPU_Pipeline/build/pipeline.fs     this program it thru the board
-#3. still working on this part making memory load  
+# 1. build bitstream (does not flash)
+bash 28_CPU_Pipeline/CPU_pipeline_build.sh          # -> 28_CPU_Pipeline/build/pipeline.fs
+
+# 2. flash board
+openFPGALoader -b tangnano20k 28_CPU_Pipeline/build/pipeline.fs
+
+# 3. send a GPU program (prebuilt hex from project 27, linked at 0x0008_0000) 
+python3 27_CPU_GPU/tools/send_program.py 27_CPU_GPU/software/gpu_demo/gpu_demo.hex -p /dev/cu.usbserial-XXXX
+#    you can lowkey send in any program you wanna run after compiled into hex code
 ```
 
 
