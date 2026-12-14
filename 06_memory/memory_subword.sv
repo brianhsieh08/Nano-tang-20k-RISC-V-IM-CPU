@@ -8,6 +8,8 @@ module memory_subword #(
     input  logic        read_enable,
     input  logic        write_enable,
     input  logic [1:0]  access_size,
+    input  logic [31:0] fetch_address,
+    output logic [31:0] fetch_data_out,
     input  logic        load_unsigned,
     output logic [31:0] read_data_out
 );
@@ -28,6 +30,16 @@ module memory_subword #(
     logic        read_unsigned_q;
 
     logic [31:0] shifted_read_word;
+
+    logic [31:0] fetch_word_q;
+    
+    initial fetch_word_q = 32'h0000_0013;   // NOP
+
+    always_ff @(posedge clk) begin
+        fetch_word_q <= memory[fetch_address[11:2]];
+    end
+
+    assign fetch_data_out = fetch_word_q;
 
     assign word_addr = address[11:2];
 

@@ -527,6 +527,10 @@ module CPU #(
    // =====================================================
     // 16. Register Writeback Mux
     // =====================================================
+    always_ff @(posedge clk) begin
+        if (reset)            csr_old_value <= 32'd0;
+        else if (csr_execute) csr_old_value <= csr_read_data;
+    end
 
     assign writeback_data =
         is_csr ? csr_old_value : normal_writeback_data;
