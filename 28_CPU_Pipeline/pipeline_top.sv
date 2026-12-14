@@ -1,455 +1,419 @@
 // ============================================================================
-//  pipeline_top -- Tang Nano 20K top level for the 5-stage pipelined CPU
+//  pipeline_top.sv -- Tang Nano 20K board top for the 5-stage pipelined CPU
+//                     (28_CPU_Pipeline/cpu_pipeline.sv), SDRAM-loaded
 // ----------------------------------------------------------------------------
-//  Clone of 19_CPU/cpu_fpga_top.sv with the multi-cycle CPU swapped for
-//  CPU_pipeline. Same board, same pinout (.cst is copied unchanged), same
-//  peripherals: PLL, 27 MHz main clock, sdram_service/sdram.v, 4 KiB BRAM,
-//  24_HDMI video, 25_framebuffer, uart_transmitter, button_input.
+//  Same boot flow as 27_CPU_GPU/cpu_gpu_top.sv, without the GPU/HDMI:
+//    * The internal BRAM holds only a one-instruction jump stub
+//      (boot_stub.hex: jal x0, 0x0008_0000).
+//    * The CPU is held in reset until program_loader has received an image
+//      over UART (115200 baud), verified it, and written it into SDRAM
+//      starting at 0x0008_0000. The loader then replies 'K' and releases the
+//      CPU.
+//    * The CPU fetches instructions from SDRAM through the cache in
+//      cpu_mem_adapter: a hit is served in one cycle on the fetch port
+//      (fetch_addr / fetch_hit / fetch_rdata); a miss makes the CPU rewind
+//      its fetch PC and request a line fill on its normal SDRAM port.
+//    * There is one SDRAM controller (sdram_ctrl, 63 MHz, 4-client
+//      round-robin arbiter). Client c = CPU (cache line fills + data),
+//      client d = program loader, clients a/b idle.
 //
-//  Basically copy and paste, but cahnged a few wire mapping from the original CPU to the new pipeline version
-//  This I did use AI lol since it does a better job at not messing up the variable wiring name.
-//
-//  CPU_pipeline replaces the multi-cycle core: same SDRAM/UART/video/gpio
-//  interface, plus its own fetch port and wider SDRAM write signals, which
-//  are unused here (tied off below).
-//
-//  Built by 28_CPU_Pipeline/CPU_pipeline_build.sh. The program image is
-//  baked into the CPU's internal BRAM at synthesis time via INIT_FILE.
+//  USAGE (same as project 27):
+//    1. Build:   bash 28_CPU_Pipeline/CPU_pipeline_build.sh
+//    2. Flash:   openFPGALoader -b tangnano20k 28_CPU_Pipeline/build/pipeline.fs
+//    3. Load app: python3 27_CPU_GPU/tools/send_program.py app.hex -p /dev/cu.usbserial-XXXX
+//  The app no longer has to fit in 4 KiB and no rebuild is needed to change it.
 // ============================================================================
 
-`ifndef PIPELINE_INIT_FILE
-`define PIPELINE_INIT_FILE "28_CPU_Pipeline/build/prog.hex"
-`endif
+module pipeline_top #(
+    // 4 KiB BRAM now holds only the jump stub into SDRAM (0x0008_0000).
+    // Resolved relative to the tool's working directory (repository root).
+    parameter INIT_FILE = "28_CPU_Pipeline/boot_stub.hex",
+    parameter logic [31:0] RESET_MTVEC = 32'h0000_0100,
+    parameter int  BUF_WORDS = 4,            // 1 disables the read-ahead line
+    parameter logic HOLD_CPU_UNTIL_LOADED = 1'b1
+) (
+    input  wire        clk,        // 27 MHz oscillator
+    input  wire        btn_s1,     // S1: system reset (active high)
+    input  wire        button_n,   // user button -> CPU GPIO (active low)
+    output wire        uart_tx,    // 115200 baud
+    input  wire        uart_rx,
+    output wire [5:0]  led,        // active low
 
-module pipeline_top (
-    input  logic clk_27m,
-    output logic led0_n,
-    output logic uart_tx,
-
-    output wire O_sdram_clk,
-    output wire O_sdram_cke,
-    output wire O_sdram_cs_n,
-    output wire O_sdram_cas_n,
-    output wire O_sdram_ras_n,
-    output wire O_sdram_wen_n,
-    inout  wire [31:0] IO_sdram_dq,
+    // SDRAM (in-package, 64 Mbit)
+    output wire        O_sdram_clk,
+    output wire        O_sdram_cke,
+    output wire        O_sdram_cs_n,
+    output wire        O_sdram_ras_n,
+    output wire        O_sdram_cas_n,
+    output wire        O_sdram_wen_n,
+    output wire [1:0]  O_sdram_ba,
     output wire [10:0] O_sdram_addr,
-    output wire [1:0] O_sdram_ba,
-    output wire [3:0] O_sdram_dqm,
-
-    // HDMI TMDS outputs
-    output wire hdmi_data0_p,
-    output wire hdmi_data0_n,
-    output wire hdmi_data1_p,
-    output wire hdmi_data1_n,
-    output wire hdmi_data2_p,
-    output wire hdmi_data2_n,
-    output wire hdmi_clk_p,
-    output wire hdmi_clk_n,
-
-    //Button
-
-    input logic button_n
+    output wire [3:0]  O_sdram_dqm,
+    inout  wire [31:0] IO_sdram_dq
 );
 
-    // ============================================================
-    // 1. SYSTEM CLOCKS AND RESET
-    // ============================================================
+    // ======================================================================
+    // 1. Clocks and reset
+    // ======================================================================
+    logic clk_sys;
+    logic clk_pix, clk_ser, clk_sdram;
+    logic rst_sys, rst_pix;
+    logic pll_locked;
 
-    logic clk_main;
-    logic clk_sdram;
-    logic pll_lock;
+    logic [31:0] mem_rdata32;      // read data broadcast by sdram_ctrl
+    logic        sdram_init_done;  // sdram_ctrl power-on init finished
 
-    Gowin_rPLL pll_inst (
-        .clkout  (clk_main),
-        .clkoutp (clk_sdram),
-        .lock    (pll_lock),
-        .reset   (1'b0),
-        .clkin   (clk_27m)
+    cpu_gpu_clocks u_clocks (
+        .clk_27m   (clk),
+        .rst_req   (btn_s1),
+        .clk_sys   (clk_sys),
+        .clk_pix   (clk_pix),
+        .clk_ser   (clk_ser),
+        .clk_sdram (clk_sdram),
+        .rst_sys   (rst_sys),
+        .rst_pix   (rst_pix),
+        .pll_locked(pll_locked)
     );
 
-    // Wait for PLL lock, then wait 63 main-clock cycles.
-    logic [5:0] startup_counter = 6'd0;
-    logic reset;
+    // ======================================================================
+    // 2. Loader interface, CPU and its peripherals
+    // ======================================================================
+    logic        app_ready;          // image verified, CPU may start
+    logic        loader_fault;
+    logic        loader_tx_pending;
+    logic        loader_tx_start;
+    logic [7:0]  loader_tx_data;
+    logic        loader_rx_pop;
 
-    always_ff @(posedge clk_main) begin
-        if (!pll_lock)
-            startup_counter <= 6'd0;
-        else if (startup_counter != 6'd63)
-            startup_counter <= startup_counter + 1'b1;
-    end
-
-    assign reset = !pll_lock || (startup_counter != 6'd63);
-
-
-    // ============================================================
-    // 2. UART
-    // ============================================================
-
-    logic       cpu_uart_wr;
-    logic [7:0] cpu_uart_data;
-    logic       uart_busy;
-
-    uart_transmitter uart_inst (
-        .clk     (clk_main),
-        .rst     (reset),
-        .data_in (cpu_uart_data),
-        .start   (cpu_uart_wr && !uart_busy),
-        .tx      (uart_tx),
-        .busy    (uart_busy)
-    );
-
-
-    // ============================================================
-    // 3. CPU AND SDRAM INTERFACES
-    // ============================================================
+    // The CPU sits in synchronous reset until an image has been verified;
+    // then it is released, fetches the BRAM stub, and jumps to 0x0008_0000.
+    logic        cpu_reset;
+    assign cpu_reset = rst_sys | (HOLD_CPU_UNTIL_LOADED && !app_ready);
 
     logic [31:0] cpu_result;
+    logic        cpu_uart_wr;
+    logic [7:0]  cpu_uart_data;
+    logic        uart_busy;
 
-    // CPU <-> SDRAM service
     logic        cpu_sdram_req;
     logic        cpu_sdram_ready;
     logic        cpu_sdram_we;
     logic [22:0] cpu_sdram_addr;
-    logic [7:0]  cpu_sdram_wdata;
+    logic [31:0] cpu_sdram_wdata;   // whole store, in byte lanes
+    logic [3:0]  cpu_sdram_wmask;
     logic        cpu_sdram_done;
     logic [31:0] cpu_sdram_rdata;
 
-    // Framebuffer controller <-> SDRAM service
-    logic        fb_sdram_req;
-    logic        fb_sdram_ready;
-    logic [22:0] fb_sdram_addr;
-    logic        fb_sdram_done;
-    logic [31:0] fb_sdram_rdata;
-
-    // CPU <-> Video configuration interface
+    // Legacy display MMIO is not wired to anything in this design.
+    /* verilator lint_off UNUSEDSIGNAL */
     logic [31:0] cpu_video_fb_base;
     logic        cpu_video_enable;
+    /* verilator lint_on UNUSEDSIGNAL */
 
-    // Validated, translated framebuffer address
-    logic        fb_base_valid;
-    logic [22:0] fb_base_addr;
+    logic        button_pressed;
 
-    logic fb_vblank;
-    // CPU-visible SDRAM starts at 0x00001000.
-    // Framebuffer controller uses physical SDRAM byte offsets.
-    assign fb_base_valid =
-        (cpu_video_fb_base >= 32'h0000_1000) &&
-        (cpu_video_fb_base <= 32'h007E_BE80) &&
-        (cpu_video_fb_base[1:0] == 2'b00);
-
-    assign fb_base_addr = cpu_video_fb_base[22:0] - 23'h001000;
-
-
-    // ============================================================
-    // 4. FRAMEBUFFER LINE-BUFFER INTERFACE
-    // ============================================================
-
-    // Controller writes framebuffer bytes into the ping-pong buffers.
-    logic       fb_line_wr_en;
-    logic       fb_line_wr_bank;
-    logic [8:0] fb_line_wr_addr;
-    logic [7:0] fb_line_wr_data;
-
-    // HDMI scanout reads framebuffer bytes from the ping-pong buffers.
-    logic       fb_line_rd_en;
-    logic       fb_line_rd_bank;
-    logic [8:0] fb_line_rd_addr;
-    logic [7:0] fb_line_rd_data;
-
-    // Buffer currently selected for display.
-    logic fb_display_bank;
-
-    // Asserted after the first framebuffer line has been loaded.
-    logic fb_display_valid;
-
-    // Pulse from scanout after it has consumed the current framebuffer row.
-    logic fb_read_complete;
-
-
-    // ============================================================
-    // 5. CPU
-    // ============================================================
+    // direct instruction-fetch port: CPU <-> cache
+    logic [22:0] cpu_fetch_addr;
+    logic        cpu_fetch_hit;
+    logic [31:0] cpu_fetch_rdata;
 
     CPU_pipeline #(
-        .INIT_FILE(`PIPELINE_INIT_FILE)
-    ) cpu_inst (
-        .clk              (clk_main),
-        .reset            (reset),
-        .result           (cpu_result),
-
-        .uart_wr_en       (cpu_uart_wr),
-        .uart_wr_data     (cpu_uart_data),
-        .uart_busy        (uart_busy),
-
-        .sdram_mem_req    (cpu_sdram_req),
-        .sdram_mem_ready  (cpu_sdram_ready),
-        .sdram_mem_we     (cpu_sdram_we),
-        .sdram_mem_addr   (cpu_sdram_addr),
-        .sdram_mem_wdata  (cpu_sdram_wdata),
-        .sdram_mem_done   (cpu_sdram_done),
-        .sdram_mem_rdata  (cpu_sdram_rdata),
-        .video_fb_base      (cpu_video_fb_base),
-        .video_enable       (cpu_video_enable),
-        .video_display_valid(fb_display_valid),
-
-        // pipeline-only ports: fetch is served by the internal BRAM and the
-        // wide-write path is unused, so tie them off.
-        .sdram_mem_wdata32(),
-        .sdram_mem_wmask  (),
-        .fetch_addr       (),
-        .fetch_hit        (1'b0),
-        .fetch_rdata      (32'd0),
-
-        .gpio_input(button_pressed)
+        .INIT_FILE       (INIT_FILE),
+        .RESET_MTVEC     (RESET_MTVEC),
+        .FAST_FETCH      (1'b1),
+        .SDRAM_WORD_WRITES(1'b1)     // a store is one SDRAM write
+    ) u_cpu (
+        .clk          (clk_sys),
+        .reset        (cpu_reset),
+        .result       (cpu_result),
+        .uart_wr_en   (cpu_uart_wr),
+        .uart_wr_data (cpu_uart_data),
+        .uart_busy    (uart_busy | loader_tx_pending),
+        .sdram_mem_req   (cpu_sdram_req),
+        .sdram_mem_ready (cpu_sdram_ready),
+        .sdram_mem_we    (cpu_sdram_we),
+        .sdram_mem_addr  (cpu_sdram_addr),
+        .sdram_mem_wdata (),         // byte-at-a-time form, not used
+        .sdram_mem_wdata32(cpu_sdram_wdata),
+        .sdram_mem_wmask (cpu_sdram_wmask),
+        .sdram_mem_done  (cpu_sdram_done),
+        .sdram_mem_rdata (cpu_sdram_rdata),
+        .fetch_addr      (cpu_fetch_addr),
+        .fetch_hit       (cpu_fetch_hit),
+        .fetch_rdata     (cpu_fetch_rdata),
+        .video_fb_base   (cpu_video_fb_base),
+        .video_enable    (cpu_video_enable),
+        .video_display_valid(1'b1),
+        .gpio_input      (button_pressed)
     );
 
+    // Shared UART transmitter: loader reply first, then CPU output.
+    logic        uart_start;
+    logic [7:0]  uart_data;
 
-    // ============================================================
-    // 6. FRAMEBUFFER CONTROLLER
-    // ============================================================
+    assign uart_start = loader_tx_pending ? loader_tx_start
+                                          : (cpu_uart_wr && !uart_busy);
+    assign uart_data  = loader_tx_pending ? loader_tx_data : cpu_uart_data;
 
-    framebuffer_controller #(
-        .LINE_BYTES     (360),
-        .WORDS_PER_LINE (90)
-    ) framebuffer_controller_inst (
-        .clk          (clk_main),
-        .rst          (reset),
-
-        // Runtime video configuration from CPU
-        .video_enable (cpu_video_enable),
-        .fb_base_valid(fb_base_valid),
-        .fb_base_addr (fb_base_addr),
-
-        // SDRAM service interface
-        .fb_req       (fb_sdram_req),
-        .fb_ready     (fb_sdram_ready),
-        .fb_addr      (fb_sdram_addr),
-        .fb_done      (fb_sdram_done),
-        .fb_rdata     (fb_sdram_rdata),
-
-        // Line-buffer write interface
-        .line_wr_en   (fb_line_wr_en),
-        .line_wr_bank (fb_line_wr_bank),
-        .line_wr_addr (fb_line_wr_addr),
-        .line_wr_data (fb_line_wr_data),
-
-        // Display / buffer management
-        .read_complete(fb_read_complete),
-        .display_bank (fb_display_bank),
-        .display_valid(fb_display_valid),
-        .vblank       (fb_vblank),
+    uart_transmitter #(
+        .CLK_HZ (63_000_000),
+        .BAUD   (115_200)
+    ) u_uart_tx (
+        .clk    (clk_sys),
+        .rst    (rst_sys),
+        .data_in(uart_data),
+        .start  (uart_start),
+        .tx     (uart_tx),
+        .busy   (uart_busy)
     );
-
-
-    // ============================================================
-    // 7. SHARED SDRAM SERVICE
-    // ============================================================
-
-    sdram_service #(
-        .FREQ(27_000_000),
-        .REFRESH_INTERVAL_US(15)
-    ) sdram_service_inst (
-        .clk        (clk_main),
-        .clk_sdram  (clk_sdram),
-        .resetn     (~reset),
-
-        // CPU client
-        .cpu_req    (cpu_sdram_req),
-        .cpu_ready  (cpu_sdram_ready),
-        .cpu_we     (cpu_sdram_we),
-        .cpu_addr   (cpu_sdram_addr),
-        .cpu_wdata  (cpu_sdram_wdata),
-        .cpu_done   (cpu_sdram_done),
-        .cpu_rdata  (cpu_sdram_rdata),
-
-        // Framebuffer client
-        .fb_req     (fb_sdram_req),
-        .fb_ready   (fb_sdram_ready),
-        .fb_addr    (fb_sdram_addr),
-        .fb_done    (fb_sdram_done),
-        .fb_rdata   (fb_sdram_rdata),
-
-        // Physical SDRAM pins
-        .SDRAM_DQ   (IO_sdram_dq),
-        .SDRAM_A    (O_sdram_addr),
-        .SDRAM_BA   (O_sdram_ba),
-        .SDRAM_nCS  (O_sdram_cs_n),
-        .SDRAM_nWE  (O_sdram_wen_n),
-        .SDRAM_nRAS (O_sdram_ras_n),
-        .SDRAM_nCAS (O_sdram_cas_n),
-        .SDRAM_CLK  (O_sdram_clk),
-        .SDRAM_CKE  (O_sdram_cke),
-        .SDRAM_DQM  (O_sdram_dqm)
-    );
-
-
-    // ============================================================
-    // 8. HDMI CLOCK GENERATION
-    // ============================================================
-
-    logic clk_135m;
-    logic hdmi_pll_locked;
-    logic hdmi_reset;
-
-    // Keep this PLL driven by the external 27 MHz clock.
-    // This is the configuration that restored the HDMI signal.
-    gowin_hdmi_pll hdmi_pll_inst (
-        .clk_27m  (clk_27m),
-        .reset    (1'b0),
-        .clk_135m (clk_135m),
-        .locked   (hdmi_pll_locked)
-    );
-
-    assign hdmi_reset = !hdmi_pll_locked;
-
-
-    // ============================================================
-    // 9. TMDS VIDEO SIGNALS
-    // ============================================================
-
-    logic [9:0] tmds_red;
-    logic [9:0] tmds_green;
-    logic [9:0] tmds_blue;
-
-    wire serial_red;
-    wire serial_green;
-    wire serial_blue;
-    wire tmds_clock;
-
-
-    // ============================================================
-    // 10. VIDEO CORE
-    // ============================================================
-
-    tmds_video_core video_inst (
-        .clk_pixel (clk_main),
-        .rst       (hdmi_reset),
-
-        // Line-buffer read interface
-        .line_buffer_data (fb_line_rd_data),
-        .display_bank     (fb_display_bank),
-
-        .line_buffer_rd_en (fb_line_rd_en),
-        .line_buffer_bank  (fb_line_rd_bank),
-        .line_buffer_addr  (fb_line_rd_addr),
-
-        // TMDS encoded outputs
-        .tmds_red   (tmds_red),
-        .tmds_green (tmds_green),
-        .tmds_blue  (tmds_blue),
-
-        // Row-consumption completion pulse
-        .read_complete (fb_read_complete),
-        .vblank(fb_vblank)
-    );
-
-
-    // ============================================================
-    // 11. FRAMEBUFFER LINE BUFFER
-    // ============================================================
-
-    framebuffer_line_buffer framebuffer_line_buffer_inst (
-        .wr_clk  (clk_main),
-        .rd_clk  (clk_main),
-
-        .wr_rst  (reset),
-        .rd_rst  (hdmi_reset),
-
-        // Write port: framebuffer controller
-        .wr_en   (fb_line_wr_en),
-        .wr_bank (fb_line_wr_bank),
-        .wr_addr (fb_line_wr_addr),
-        .wr_data (fb_line_wr_data),
-
-        // Read port: HDMI scanout
-        .rd_en   (fb_line_rd_en),
-        .rd_bank (fb_line_rd_bank),
-        .rd_addr (fb_line_rd_addr),
-        .rd_data (fb_line_rd_data)
-    );
-
-
-    // ============================================================
-    // 12. TMDS SERIALIZER
-    // ============================================================
-
-    tmds_serializer serializer_inst (
-        .clk_pixel    (clk_main),
-        .clk_pixel_x5 (clk_135m),
-        .rst          (hdmi_reset),
-
-        .tmds_red   (tmds_red),
-        .tmds_green (tmds_green),
-        .tmds_blue  (tmds_blue),
-
-        .serial_red   (serial_red),
-        .serial_green (serial_green),
-        .serial_blue  (serial_blue),
-        .tmds_clock   (tmds_clock)
-    );
-
-
-    // ============================================================
-    // 13. HDMI DIFFERENTIAL OUTPUTS
-    // ============================================================
-
-    differential_output hdmi_data0_diff (
-        .signal_in (serial_blue),
-        .signal_p  (hdmi_data0_p),
-        .signal_n  (hdmi_data0_n)
-    );
-
-    differential_output hdmi_data1_diff (
-        .signal_in (serial_green),
-        .signal_p  (hdmi_data1_p),
-        .signal_n  (hdmi_data1_n)
-    );
-
-    differential_output hdmi_data2_diff (
-        .signal_in (serial_red),
-        .signal_p  (hdmi_data2_p),
-        .signal_n  (hdmi_data2_n)
-    );
-
-    differential_output hdmi_clock_diff (
-        .signal_in (tmds_clock),
-        .signal_p  (hdmi_clk_p),
-        .signal_n  (hdmi_clk_n)
-    );
-
-
-    // ============================================================
-    // 14. DEBUG LED
-    // ============================================================
-
-    // Sticky LED: lights once the CPU result register reaches 12.
-    logic result_seen = 1'b0;
-
-    always_ff @(posedge clk_main) begin
-        if (reset)
-            result_seen <= 1'b0;
-        else if (cpu_result == 32'd12)
-            result_seen <= 1'b1;
-    end
-
-    assign led0_n = ~button_pressed;
-
-
-
-    // ============================================================
-    // 15. Physical Button
-    // ============================================================
-
-    logic button_pressed;
 
     button_input #(
-        .DEBOUNCE_CYCLES(270_000)
-    ) button_inst (
-        .clk(clk_27m),
-        .reset(reset),
-        .button_n(button_n),
+        .DEBOUNCE_CYCLES(630_000)
+    ) u_button (
+        .clk           (clk_sys),
+        .reset         (rst_sys),
+        .button_n      (button_n),
         .button_pressed(button_pressed)
     );
+
+    // ======================================================================
+    // 3. UART receiver (program download)
+    // ======================================================================
+    logic [7:0]  uart_rx_data;
+    logic        uart_rx_valid;
+    logic        uart_rx_pop;
+    logic        uart_rx_overrun;
+    logic [15:0] uart_rx_level;
+
+    uart_rx_fifo #(
+        .CLK_HZ(63_000_000),
+        .BAUD  (115_200)
+    ) u_uart_rx (
+        .clk     (clk_sys),
+        .rst     (rst_sys),
+        .rx      (uart_rx),
+        .data    (uart_rx_data),
+        .valid   (uart_rx_valid),
+        .pop     (uart_rx_pop),
+        .overrun (uart_rx_overrun),
+        .level   (uart_rx_level)
+    );
+
+    // ======================================================================
+    // 3b. Program loader: UART image -> SDRAM client "d" -> CPU release
+    // ======================================================================
+    logic        ldr_req, ldr_we, ldr_ack;
+    logic [20:0] ldr_addr;
+    logic [31:0] ldr_wdata;
+    logic [3:0]  ldr_wmask;
+    logic [8:0]  ldr_len;
+
+    program_loader u_loader (
+        .clk            (clk_sys),
+        .rst            (rst_sys),
+        .rx_data        (uart_rx_data),
+        .rx_valid       (uart_rx_valid),
+        .rx_pop         (loader_rx_pop),
+        .tx_start       (loader_tx_start),
+        .tx_data        (loader_tx_data),
+        .tx_busy        (uart_busy),
+        .tx_pending     (loader_tx_pending),
+        .mem_req        (ldr_req),
+        .mem_we         (ldr_we),
+        .mem_addr       (ldr_addr),
+        .mem_wdata      (ldr_wdata),
+        .mem_wmask      (ldr_wmask),
+        .mem_len        (ldr_len),
+        .mem_ack        (ldr_ack),
+        .app_ready      (app_ready),
+        .fault          (loader_fault)
+    );
+
+    assign uart_rx_pop = loader_rx_pop;
+
+    // ======================================================================
+    // 4. CPU memory path: cache adapter -> SDRAM client "c"
+    // ======================================================================
+    logic        c_req;
+    logic        c_we;
+    logic [20:0] c_addr;
+    logic [31:0] c_wdata;
+    logic [3:0]  c_wmask;
+    logic [8:0]  c_len;
+    logic        c_ack;
+    logic        c_rvalid;
+
+    // No MMIO register window in this top: the CPU's own MMIO (UART / GPIO /
+    // legacy display) is handled inside cpu_pipeline, so the adapter's mmio
+    // port is a zero-wait stub.
+    logic        mmio_req, mmio_we;
+    logic [11:0] mmio_addr;
+    logic [7:0]  mmio_wdata;
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic [31:0] mmio_rdata_unused;
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    cpu_mem_adapter #(
+        .BUF_WORDS(BUF_WORDS)
+    ) u_mem (
+        .clk        (clk_sys),
+        .rst        (rst_sys),
+        .flush      (cpu_reset),   // empty the cache while a program is loaded
+        .fetch_addr  (cpu_fetch_addr),
+        .fetch_hit   (cpu_fetch_hit),
+        .fetch_rdata (cpu_fetch_rdata),
+        .req        (cpu_sdram_req),
+        .req_ready  (cpu_sdram_ready),
+        .we         (cpu_sdram_we),
+        .addr       (cpu_sdram_addr),
+        .wdata      (cpu_sdram_wdata),
+        .wmask      (cpu_sdram_wmask),
+        .done       (cpu_sdram_done),
+        .rdata      (cpu_sdram_rdata),
+        .mem_req    (c_req),
+        .mem_we     (c_we),
+        .mem_addr   (c_addr),
+        .mem_wdata  (c_wdata),
+        .mem_wmask  (c_wmask),
+        .mem_len    (c_len),
+        .mem_ack    (c_ack),
+        .mem_rvalid (c_rvalid),
+        .mem_rdata  (mem_rdata32),
+        .mmio_req   (mmio_req),
+        .mmio_we    (mmio_we),
+        .mmio_addr  (mmio_addr),
+        .mmio_wdata (mmio_wdata),
+        .mmio_done  (1'b1),
+        .mmio_rdata (mmio_rdata_unused)
+    );
+
+    // ======================================================================
+    // 5. SDRAM: loader (d) + CPU (c) -> 63 MHz controller (a, b idle)
+    // ======================================================================
+    logic        mem_req, mem_we, mem_ack, mem_rvalid, mem_wnext;
+    logic [20:0] mem_addr;
+    logic [31:0] mem_wdata;
+    logic [3:0]  mem_wmask;
+    logic [8:0]  mem_len;
+
+    logic [31:0] sdram_dq_out;
+    logic        sdram_dq_oe;
+
+    /* verilator lint_off PINMISSING */
+    sdram_arb_rr u_arb (
+        .clk     (clk_sys),
+        .rst     (rst_sys),
+        .a_req   (1'b0),
+        .a_we    (1'b0),
+        .a_addr  (21'd0),
+        .a_wdata (32'd0),
+        .a_wmask (4'd0),
+        .a_len   (9'd0),
+        .a_ack   (),
+        .a_rvalid(),
+        .a_wnext (),
+        .b_req   (1'b0),
+        .b_we    (1'b0),
+        .b_addr  (21'd0),
+        .b_wdata (32'd0),
+        .b_wmask (4'd0),
+        .b_len   (9'd0),
+        .b_ack   (),
+        .b_rvalid(),
+        .b_wnext (),
+        .c_req   (c_req),
+        .c_we    (c_we),
+        .c_addr  (c_addr),
+        .c_wdata (c_wdata),
+        .c_wmask (c_wmask),
+        .c_len   (c_len),
+        .c_ack   (c_ack),
+        .c_rvalid(c_rvalid),
+        .c_wnext (),
+        .d_req   (ldr_req),
+        .d_we    (ldr_we),
+        .d_addr  (ldr_addr),
+        .d_wdata (ldr_wdata),
+        .d_wmask (ldr_wmask),
+        .d_len   (ldr_len),
+        .d_ack   (ldr_ack),
+        .d_rvalid(),
+        .d_wnext (),
+        .m_req   (mem_req),
+        .m_we    (mem_we),
+        .m_addr  (mem_addr),
+        .m_wdata (mem_wdata),
+        .m_wmask (mem_wmask),
+        .m_len   (mem_len),
+        .m_ack   (mem_ack),
+        .m_rvalid(mem_rvalid),
+        .m_wnext (mem_wnext)
+    );
+    /* verilator lint_on PINMISSING */
+
+    sdram_ctrl #(
+        .CLK_HZ(63_000_000)
+    ) u_sdram (
+        .clk        (clk_sys),
+        .rst        (rst_sys),
+        .req        (mem_req),
+        .we         (mem_we),
+        .addr       (mem_addr),
+        .wdata      (mem_wdata),
+        .wmask      (mem_wmask),
+        .len        (mem_len),
+        .wnext      (mem_wnext),
+        .ack        (mem_ack),
+        .rvalid     (mem_rvalid),
+        .rdata      (mem_rdata32),
+        .init_done  (sdram_init_done),
+        .rd_sample  (3'd5),
+        .sdram_cke  (O_sdram_cke),
+        .sdram_cs_n (O_sdram_cs_n),
+        .sdram_ras_n(O_sdram_ras_n),
+        .sdram_cas_n(O_sdram_cas_n),
+        .sdram_we_n (O_sdram_wen_n),
+        .sdram_ba   (O_sdram_ba),
+        .sdram_addr (O_sdram_addr),
+        .sdram_dqm  (O_sdram_dqm),
+        .sdram_dq_out(sdram_dq_out),
+        .sdram_dq_oe (sdram_dq_oe),
+        .sdram_dq_in (IO_sdram_dq)
+    );
+
+    assign IO_sdram_dq = sdram_dq_oe ? sdram_dq_out : 32'bz;
+
+    // Physical SDRAM clock: 0 on the rising edge and 1 on the falling edge of
+    // the PLL's phase-shifted output (same trick as project 27).
+    ODDR u_sdram_clk (
+        .D0 (1'b0),
+        .D1 (1'b1),
+        .TX (1'b0),
+        .CLK(clk_sdram),
+        .Q0 (O_sdram_clk),
+        .Q1 ()
+    );
+
+    // ======================================================================
+    // 6. Debug LEDs (active low)
+    // ======================================================================
+    assign led = ~{
+        button_pressed,     // led[5] CPU GPIO button pressed
+        1'b0,               // led[4] unused (no display in this top)
+        app_ready,          // led[3] image verified, CPU released
+        ~loader_fault,      // led[2] on = last transfer rejected
+        sdram_init_done,    // led[1] SDRAM initialisation finished
+        pll_locked          // led[0] both PLLs locked
+    };
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic unused_ok;
+    assign unused_ok = &{1'b0, clk_pix, clk_ser, rst_pix, cpu_result,
+                         cpu_video_fb_base, cpu_video_enable,
+                         uart_rx_overrun, uart_rx_level,
+                         mmio_req, mmio_we, mmio_addr, mmio_wdata,
+                         mem_rvalid, mem_wnext};
+    /* verilator lint_on UNUSEDSIGNAL */
 
 endmodule

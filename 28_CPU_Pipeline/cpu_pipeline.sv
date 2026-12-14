@@ -88,29 +88,63 @@ module CPU_pipeline #(
     logic [31:0] redirect_target;
 
     // ---- IF fetch staging: FIFO absorbs fetch-ahead across long stalls ----
-    // The BRAM fetch port has a 1-cycle synchronous read: the word for the
-    // address presented on pc_out appears on bram_fetch_data one cycle later,
-    // tagged by fetch_addr_prev (invariant: fetch_addr_prev(t)==pc_out(t-1)).
+    // Two instruction sources share the same 1-cycle timing:
+    //   * pc < 0x0008_0000         : the internal 4 KiB BRAM fetch port
+    //   * 0x0008_0000..0x007F_FFFF : the SDRAM cache fetch probe (fetch_addr /
+    //     fetch_hit / fetch_rdata from cpu_mem_adapter in the top level)
+    // Either way the word for the address presented on pc_out at cycle t shows
+    // up one cycle later, tagged by fetch_addr_prev (fetch_addr_prev(t) ==
+    // pc_out(t-1)). The cache probe yields a word only when fetch_hit is high;
+    // on a miss the front end rewinds pc_out to the address that missed and
+    // requests a cache line fill over the normal SDRAM request port
+    // (sdram_req_int, shared with MEM-stage accesses) until fetch_hit returns.
     // A small FIFO holds fetch-ahead so a long EX freeze (multi-cycle DIV) can
     // never drop an in-flight instruction. When the FIFO is full, pc_out is
-    // held and the pending word simply stays on the BRAM output until room frees.
+    // held and the pending word simply stays on the bus output until room frees.
     localparam int FQ_DEPTH = 4;
+    localparam logic [31:0] FETCH_SDRAM_LO = 32'h0008_0000;
+    localparam logic [31:0] FETCH_SDRAM_HI = 32'h007F_FFFF;
 
     logic [31:0] bram_fetch_data;     // raw word from the BRAM fetch port
-    logic [31:0] fetch_addr_prev;     // address whose word is on bram_fetch_data
-    logic        fetch_discard;       // current BRAM word is stale (post reset/redirect)
+    logic [31:0] fetch_addr_prev;     // address whose word is on the fetch bus
+    logic        fetch_discard;       // current fetch word is stale (post reset/redirect)
     logic [31:0] fq_pc    [0:FQ_DEPTH-1];
     logic [31:0] fq_instr [0:FQ_DEPTH-1];
     logic [2:0]  fq_cnt;              // 0..FQ_DEPTH
     logic [1:0]  fq_rd, fq_wr;
 
+    // Which source does the word tagged fetch_addr_prev come from?
+    wire prev_from_sdram = (fetch_addr_prev >= FETCH_SDRAM_LO) &&
+                           (fetch_addr_prev <= FETCH_SDRAM_HI);
+    wire [31:0] fetch_word       = prev_from_sdram ? fetch_rdata : bram_fetch_data;
+    wire        fetch_word_valid = !fetch_discard && (!prev_from_sdram || fetch_hit);
+
+    // Cache line-fill FSM (SDRAM-backed instruction fetch):
+    //   IF_REQ   : hold the request to the CPU's sdram_adapter until accepted
+    //   IF_WAIT  : adapter read is in flight, wait for done (line now valid)
+    //   IF_DRAIN : wait for the re-probe of if_fill_addr to report a hit
+    typedef enum logic [1:0] {IF_IDLE, IF_REQ, IF_WAIT, IF_DRAIN} if_state_t;
+    if_state_t   if_fill_state;
+    logic [31:0] if_fill_addr;
+    logic [1:0]  if_drain_cnt;
+    wire         if_fill_busy = (if_fill_state != IF_IDLE);
+    wire         if_fill_sel  = (if_fill_state == IF_REQ) ||
+                                (if_fill_state == IF_WAIT);   // owns SDRAM request port
+    wire         if_in_req    = (if_fill_state == IF_REQ);
+
+    // While a MEM-stage SDRAM access owns the adapter's normal port, the cache
+    // RAMs are indexed by that access and the fetch probe is invalid; hold the
+    // fetch pointer and ignore the stale probe result on the cycle it clears.
+    wire  fetch_pause        = mem_stall_busy;
+    logic fetch_pause_q;
+    wire  fetch_resume_stale = fetch_pause_q && !fetch_pause;
+
     wire fq_full  = (fq_cnt == FQ_DEPTH[2:0]);
     wire fq_empty = (fq_cnt == 3'd0);
     // pop: hand the head word to IF/ID this cycle
     wire fq_take  = !fq_empty && !ifid_hold && !ifid_flush && !pc_redirect;
-    // 1-deep skid: bram_fetch_data is memory[pc_out(t-1)], so ONE word is
-    // perpetually in flight between the PC and the FIFO. When fq fills, the
-    // word delivered that cycle has nowhere to go and is lost. The skid gives
+    // 1-deep skid: one word is perpetually in flight between PC and FIFO. When
+    // fq fills, the word delivered that cycle has nowhere to go; the skid gives
     // it a home. "fresh" is detected by comparing the tag against the last
     // address stored, which handles stalls, redirects and reset uniformly.
     logic        skid_v;
@@ -119,7 +153,7 @@ module CPU_pipeline #(
     logic        last_fap_v;
 
     wire sink_ready  = !fq_full || fq_take;                           // FIFO can take a word
-    wire deliver_new = !fetch_discard && (!last_fap_v || (fetch_addr_prev != last_fap));
+    wire deliver_new = fetch_word_valid && (!last_fap_v || (fetch_addr_prev != last_fap));
 
     wire skid_drain  = skid_v && sink_ready;                          // skid (older) -> FIFO
     wire bus_to_fifo = !skid_drain && deliver_new && sink_ready;      // fresh word -> FIFO
@@ -130,9 +164,32 @@ module CPU_pipeline #(
     wire       next_skid_v = skid_drain ? (deliver_new ? 1'b1 : 1'b0)
                            : (deliver_new ? (sink_ready ? skid_v : 1'b1)
                                           : skid_v);
-    // advance the fetch pointer only if the next word will have a home
-    wire       can_adv = fetch_discard ? 1'b0
-                       : ((next_fq_cnt < FQ_DEPTH[2:0]) || !next_skid_v);
+
+    // A MEM-stage SDRAM access can claim the adapter's normal port in the very
+    // cycle a fetch probe was issued, so that probe is dropped and the word
+    // has no data when the pause begins. Rewind the fetch pointer to that
+    // address for the duration of the pause; it is re-probed after the pause.
+    wire probe_lost_at_pause = fetch_pause && !fetch_discard && prev_from_sdram &&
+                               !fetch_hit && (pc_out == fetch_addr_prev + 32'd4) &&
+                               (!last_fap_v || (fetch_addr_prev != last_fap));
+
+    // Cache miss recovery: the word on the bus for fetch_addr_prev missed.
+    // Rewind pc_out to that address and drop the probe already issued for the
+    // following word (pc_out = missed + 4) with fetch_discard.
+    wire cache_miss    = !reset && !fetch_pause && !fetch_resume_stale &&
+                         !fetch_discard && !if_fill_busy && prev_from_sdram && !fetch_hit;
+    wire if_fill_start = cache_miss && !mem_stall_busy && !pc_redirect;
+
+    // Hold the fetch pointer while a cache fill is in progress, and advance
+    // only if the next word will have a home in the FIFO or the skid.
+    wire fetch_hold = fetch_pause || fetch_resume_stale ||
+                      (if_fill_state == IF_REQ) || (if_fill_state == IF_WAIT) ||
+                      ((if_fill_state == IF_DRAIN) && !fetch_hit);
+    wire can_adv = fetch_discard ? 1'b0
+                 : (!fetch_hold && ((next_fq_cnt < FQ_DEPTH[2:0]) || !next_skid_v));
+
+    // The cache probes pc_out one cycle ahead, same as the BRAM fetch port.
+    assign fetch_addr = pc_out[22:0] - 23'h00_1000;
 
     always_ff @(posedge clk) begin
         if (reset) begin
@@ -145,13 +202,18 @@ module CPU_pipeline #(
             skid_v          <= 1'b0;
             last_fap        <= 32'd0;
             last_fap_v      <= 1'b0;
+            fetch_pause_q   <= 1'b0;
+            if_fill_state   <= IF_IDLE;
+            if_fill_addr    <= 32'd0;
+            if_drain_cnt    <= 2'd0;
         end
         else begin
             fetch_discard <= 1'b0;          // one stale cycle after reset/redirect
+            fetch_pause_q <= fetch_pause;
 
             if (pc_redirect) begin
                 pc_out        <= redirect_target;
-                fetch_discard <= 1'b1;      // BRAM still holds the old-path word
+                fetch_discard <= 1'b1;      // bus still holds the old-path word
                 fq_cnt        <= 3'd0;
                 fq_rd         <= 2'd0;
                 fq_wr         <= 2'd0;
@@ -166,19 +228,19 @@ module CPU_pipeline #(
                     fq_wr           <= fq_wr + 2'd1;
                     if (deliver_new) begin
                         skid_pc    <= fetch_addr_prev;
-                        skid_instr <= bram_fetch_data;
+                        skid_instr <= fetch_word;
                         skid_v     <= 1'b1;
                     end
                     else skid_v <= 1'b0;
                 end
                 else if (bus_to_fifo) begin
                     fq_pc[fq_wr]    <= fetch_addr_prev;
-                    fq_instr[fq_wr] <= bram_fetch_data;
+                    fq_instr[fq_wr] <= fetch_word;
                     fq_wr           <= fq_wr + 2'd1;
                 end
                 else if (bus_park) begin
                     skid_pc    <= fetch_addr_prev;
-                    skid_instr <= bram_fetch_data;
+                    skid_instr <= fetch_word;
                     skid_v     <= 1'b1;
                 end
 
@@ -190,10 +252,41 @@ module CPU_pipeline #(
                 if (fq_take) fq_rd <= fq_rd + 2'd1;
                 fq_cnt <= next_fq_cnt;
 
-                if (can_adv) pc_out <= pc_out + 32'd4;
+                if (if_fill_start) begin
+                    // SDRAM fetch miss: rewind to the address that missed and
+                    // drop the probe already issued for the following word.
+                    pc_out        <= fetch_addr_prev;
+                    fetch_discard <= 1'b1;
+                end
+                else if (can_adv) pc_out <= pc_out + 32'd4;
+                else if (probe_lost_at_pause) pc_out <= fetch_addr_prev;
             end
 
             fetch_addr_prev <= pc_out;      // tracks the presented address
+
+            // SDRAM fetch line-fill FSM
+            case (if_fill_state)
+                IF_IDLE: begin
+                    if (if_fill_start) begin
+                        if_fill_state <= IF_REQ;
+                        if_fill_addr  <= fetch_addr_prev;
+                    end
+                end
+                IF_REQ:  if (sdram_req_ready) if_fill_state <= IF_WAIT;
+                IF_WAIT: begin
+                    if (sdram_done) begin
+                        if_fill_state <= IF_DRAIN;
+                        if_drain_cnt  <= 2'd0;
+                    end
+                end
+                IF_DRAIN: begin
+                    if (fetch_hit || (if_drain_cnt == 2'd3))
+                        if_fill_state <= IF_IDLE;
+                    else
+                        if_drain_cnt <= if_drain_cnt + 2'd1;
+                end
+                default: if_fill_state <= IF_IDLE;
+            endcase
         end
     end
 
@@ -491,7 +584,7 @@ module CPU_pipeline #(
         .id_uses_rs1       (uses_rs1),
         .id_uses_rs2       (uses_rs2),
         .div_busy          (div_stall),  // Layer 4: freeze EX while dividing
-        .mem_busy(mem_stall_busy),     
+        .mem_busy          (mem_stall_busy || if_fill_busy),  // Layer 6: also freeze for SDRAM fetch fills
         .fetch_busy        (1'b0),      // front-end injects bubbles, never stalls
         .pc_hold           (pc_hold),
         .ifid_hold         (ifid_hold),
@@ -670,21 +763,32 @@ module CPU_pipeline #(
         else                         memory_read_data = ram_read_data;
     end
 
-    // SDRAM adapter (needs Layer 6 stalls before it is usable)
+    // SDRAM adapter (instruction-fetch line fills + MEM-stage accesses)
     logic sdram_req_ready, sdram_done;
+
+    // The adapter has one request port: a MEM-stage access (Mem_stall) owns it
+    // whenever a cache line fill is not in progress; a fetch fill (if_fill_sel)
+    // owns it during IF_REQ / IF_WAIT. The two can never be active together:
+    // Mem_stall's mem_access is gated by !if_fill_busy, and if_fill_start is
+    // gated by !mem_stall_busy.
+    wire        adapter_req      = if_fill_sel ? if_in_req  : sdram_req_int;
+    wire        adapter_we       = if_fill_sel ? 1'b0       : exmem_mem_write;
+    wire [31:0] adapter_addr     = if_fill_sel ? if_fill_addr : memory_address;
+    wire [1:0]  adapter_size     = if_fill_sel ? 2'b10      : exmem_access_size;
+    wire        adapter_unsigned = if_fill_sel ? 1'b1       : exmem_load_unsigned;
 
     sdram_adapter #(
         .SDRAM_BASE(32'h0000_1000),
         .WORD_WRITES(SDRAM_WORD_WRITES)
     ) sdram_adapter_inst (
         .clk(clk), .reset(reset),
-        .req(sdram_req_int), 
+        .req(adapter_req), 
         .req_ready(sdram_req_ready),
-        .we(exmem_mem_write),
-        .addr(memory_address),
+        .we(adapter_we),
+        .addr(adapter_addr),
         .wdata(exmem_rs2_val),
-        .access_size(exmem_access_size),
-        .load_unsigned(exmem_load_unsigned),
+        .access_size(adapter_size),
+        .load_unsigned(adapter_unsigned),
         .rdata(sdram_rdata),
         .done(sdram_done),
         .mem_req(sdram_mem_req), .mem_ready(sdram_mem_ready),
@@ -694,13 +798,43 @@ module CPU_pipeline #(
         .mem_wdata32(sdram_mem_wdata32), .mem_wmask(sdram_mem_wmask)
     );
 
+    // MEM/WB is held (not flushed) while the MEM stage is frozen on an SDRAM
+    // access or a fetch line fill: the instruction sitting in WB must stay
+    // available for EX forwarding. Its load data is re-sampled on the first
+    // freeze cycle (while the live MEM read data is still the WB word's), and
+    // that sample is used for the rest of the freeze.
+    wire pipe_mem_freeze = mem_stall_busy || if_fill_busy;
+    logic freeze_q;
+    logic [31:0] memwb_load_sample;
     always_ff @(posedge clk) begin
-        memwb_alu_result <= exmem_alu_result;
-        memwb_pc_plus4   <= exmem_pc_plus4;
-        memwb_rd         <= exmem_rd;
-        memwb_wb_sel     <= exmem_wb_sel;
-        memwb_valid     <= !reset && exmem_valid && mem_capture;
-        memwb_reg_write <= !reset && exmem_valid && mem_capture && exmem_reg_write;
+        if (reset) begin
+            freeze_q           <= 1'b0;
+            memwb_load_sample  <= 32'd0;
+        end
+        else begin
+            freeze_q <= pipe_mem_freeze;
+            if (!freeze_q) memwb_load_sample <= memory_read_data;
+        end
+    end
+    wire [31:0] wb_load_data = freeze_q ? memwb_load_sample : memory_read_data;
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            memwb_valid     <= 1'b0;
+            memwb_reg_write <= 1'b0;
+            memwb_rd        <= 5'd0;
+            memwb_wb_sel    <= 3'd0;
+            memwb_alu_result <= 32'd0;
+            memwb_pc_plus4  <= 32'd0;
+        end
+        else if (!pipe_mem_freeze) begin
+            memwb_alu_result <= exmem_alu_result;
+            memwb_pc_plus4   <= exmem_pc_plus4;
+            memwb_rd         <= exmem_rd;
+            memwb_wb_sel     <= exmem_wb_sel;
+            memwb_valid      <= exmem_valid && mem_capture;
+            memwb_reg_write  <= exmem_valid && mem_capture && exmem_reg_write;
+        end
     end
 
     // WB
@@ -713,7 +847,7 @@ module CPU_pipeline #(
         .rd_in            (memwb_rd),
         .writes_rd_in     (memwb_reg_write),
         .result_in        (wb_result_pre),
-        .load_data_in     (memory_read_data),
+        .load_data_in     (wb_load_data),
         .wb_sel           (memwb_wb_sel == 3'b001),
         .reg_write_enable (reg_write_enable),
         .reg_write_addr   (wb_addr_unused),
@@ -735,10 +869,10 @@ module CPU_pipeline #(
 
     Mem_stall mem_stall_inst (
         .clk(clk), .reset(reset),
-        .mem_access (mem_access_mem),
+        .mem_access (mem_access_mem && !if_fill_busy),  // yield the port to a fetch fill
         .is_sdram   (sdram_address_sel),
-        .req_ready  (sdram_req_ready),   // adapter's req_ready
-        .done       (sdram_done),        // adapter's done
+        .req_ready  (if_fill_sel ? 1'b0 : sdram_req_ready),   // adapter's req_ready
+        .done       (if_fill_sel ? 1'b0 : sdram_done),        // adapter's done
         .mem_busy   (mem_stall_busy),
         .sdram_req  (sdram_req_int),
         .capture    (mem_capture)
@@ -748,7 +882,6 @@ module CPU_pipeline #(
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_ok;
     assign unused_ok = &{1'b0, is_ecall, is_ebreak, is_mret, mtvec, mepc,
-                     fetch_hit, fetch_rdata,
                      sdram_req_ready, sdram_done, memwb_valid, FAST_FETCH,
                      pc_hold, wb_addr_unused, fwd_a_sel, fwd_b_sel};
 

@@ -69,7 +69,11 @@ run() {
 }
 
 targets=("$@")
-[[ ${#targets[@]} -eq 0 ]] && targets=(full smoke mem_stall)
+[[ ${#targets[@]} -eq 0 ]] && targets=(full smoke mem_stall sdram_fetch)
+
+# Extra RTL for the SDRAM-fetch test: the cache adapter and the behavioural
+# SDRAM model from project 27's sim directory.
+SDRAM_SRC=("$HERE/cpu_mem_adapter.sv" "$ROOT/27_CPU_GPU/sim/sdram_contract_model.sv")
 
 for t in "${targets[@]}"; do
     case "$t" in
@@ -83,8 +87,10 @@ for t in "${targets[@]}"; do
             build smoke tb "$HERE/tb_smoke.sv" ${extra[@]+"${extra[@]}"} ;;
         mem_stall)
             build mem_stall tb_mem_stall "$HERE/tb_mem_stall.sv" ;;
+        sdram_fetch)
+            build sdram_fetch tb_sdram_fetch "$HERE/tb_sdram_fetch.sv" "${SDRAM_SRC[@]}" ;;
         *)
-            echo "ERROR: unknown target '$t' (choose: full | smoke | mem_stall)" >&2; exit 1 ;;
+            echo "ERROR: unknown target '$t' (choose: full | smoke | mem_stall | sdram_fetch)" >&2; exit 1 ;;
     esac
     [[ "$RUN" == "1" ]] && run "$t"
 done

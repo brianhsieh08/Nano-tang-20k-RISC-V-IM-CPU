@@ -18,30 +18,70 @@ Each stage handles a different part of instruction execution, allowing multiple 
 
 ### FPGA build (Tang Nano 20K)
 
-`28_CPU_Pipeline/pipeline_top.sv` is the board top: a copy of `19_CPU/cpu_fpga_top.sv`
-with the multi-cycle CPU replaced by `CPU_pipeline` (same SDRAM/UART/video/gpio
-interface; the pipeline's extra fetch and wide-write ports are tied off). The pin
-constraints are `28_CPU_Pipeline/constraints/pipeline_top.cst`, copied unchanged
-from `cpu_fpga_top.cst`.
+Programs are now loaded into **SDRAM** (not the 4 KiB BRAM), using the same
+memory map and loader flow as `27_CPU_GPU`:
+
+`28_CPU_Pipeline/pipeline_top.sv` is the board top. The internal BRAM holds
+only the one-instruction jump stub `boot_stub.hex` (`jal x0, 0x0008_0000`).
+The CPU is held in reset until `program_loader` (project 27's UART loader) has
+received an image at 0x0008_0000; the loader replies `K` and releases the CPU.
 
 ```
 ./28_CPU_Pipeline/CPU_pipeline_build.sh          # builds build/pipeline.fs, does not flash
 openFPGALoader -b tangnano20k 28_CPU_Pipeline/build/pipeline.fs
+python3 27_CPU_GPU/tools/send_program.py my_app.hex -p /dev/cu.usbserial-XXXX
 ```
 
-The program image is baked into the CPU's internal 4 KiB BRAM at synthesis time
-(`INIT_FILE`), defaulting to `prog_full.hex`; override with `HEX=my.hex`. There is
-no UART program-loader path for this core yet — to change the program, rebuild the
-bitstream. All RTL is read with `read_verilog -sv` (not slang): `gowin_hdmi_pll.sv`
-sets `rPLL` primitive parameters via `defparam`, which slang rejects.
+The bitstream no longer depends on the application: any program linked at
+`0x0008_0000` (any size, up to SDRAM capacity) can be sent over USB serial
+without rebuilding. Assembly/linking for project 27's board targets the same
+base address.
+
+Memory-block constraints (same as project 27): SDRAM controller `sdram_ctrl`
+(63 MHz) with the 4-client `sdram_arb_rr`; client `c` is the CPU's cache
+adapter, client `d` is the loader, `a`/`b` idle. `cpu_mem_adapter` holds the
+instruction word as well as the line cache, so the fast fetch port
+(`fetch_addr` / `fetch_hit` / `fetch_rdata`) reads SDRAM through the cache.
+On a fetch miss, the cache adapter does a line fill (`BUF_WORDS` = 4 words, set
+`BUF_WORDS=1` for no read-ahead), and the pipeline's line-fill FSM stalls the
+fetch into the FIFO while the line fills. Data loads/stores use the existing
+`Mem_stall` FSM and the adapter's normal port.
+
+All RTL is read with `read_verilog -sv` (not slang): the project 27
+`cpu_gpu_clocks.sv` / `gowin_prims.sv` primitives set `rPLL` parameters via
+`defparam`-style parameters, which slang rejects.
 
 ### Verification
-- Integrated pipeline smoke test passed.
-- Forwarding, load-use hazards, memory operations, and branch flushing verified.
-- SDRAM stall controller unit test passed.
+- Integrated pipeline smoke test passed (`tb_smoke.sv`).
+- Full ISA/conformance test passed (`tb_full.sv`: 257 checks, RV32I+M incl.
+  loads/stores of every width, branches, jumps, DIV/REM, FENCE).
+- SDRAM stall controller unit test passed (`tb_mem_stall.sv`).
+- End-to-end SDRAM fetch test passed (`tb_sdram_fetch.sv`): executes a
+  position-independent program from SDRAM through the cache, including a
+  store-then-load-use-then-branch sequence; `SDRAM[0..3] = 5050 100 5051 5051`
+  after 1107 cycles with 11 cache line fills.
 - Verilator lint completed with zero errors.
+- Bitstream builds cleanly (`CPU_pipeline_build.sh`).
 
-The new architecture is functionally verified for the tested cases. Full SDRAM integration and FPGA timing closure remain outstanding.
+Run all four testbenches with `cd 28_CPU_Pipeline && RUN=1 ./build.sh`.
+
+### Fetch-path notes (SDRAM-backed)
+- `fetch_pause = mem_stall_busy`: a MEM-stage SDRAM access owns the cache
+  adapter's normal port, which invalidates the fetch probe, so the fetch
+  pointer is held while a MEM stall is active.
+- `probe_lost_at_pause`: if the MEM stall begins in the same cycle a fetch
+  probe was issued, that probe is dropped. The fetch pointer is rewound to that
+  address (`pc_out <= fetch_addr_prev`, only while `pc_out == fap + 4`) so it
+  is re-probed after the stall.
+- `memwb` is held (not flushed) while `mem_stall_busy || if_fill_busy`, so the
+  WB instruction stays available for EX forwarding through long freezes. Its
+  load data is sampled on the first freeze cycle (`freeze_q`), since the live
+  MEM read data is only valid in the WB cycle itself.
+- Line-fill FSM: `IF_REQ → IF_WAIT → IF_DRAIN`, where `IF_DRAIN` waits for the
+  re-probe of `if_fill_addr` to hit before resuming normal fetch.
+
+The new architecture is functionally verified for the tested cases. FPGA timing
+closure remains outstanding.
 
 ### NOTE
 - this pipeline integration follows a fairly basic approach
