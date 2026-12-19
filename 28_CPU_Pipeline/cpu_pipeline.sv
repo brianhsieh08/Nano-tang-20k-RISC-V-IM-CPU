@@ -356,7 +356,7 @@ module CPU_pipeline #(
     logic uses_rs1, uses_rs2;
     assign uses_rs1 = is_alu_reg | is_alu_imm | (load_type != 3'b000) |
                       (store_type != 2'b00) | (branch_type != 3'b000) |
-                      (jump_type == 2'b10);
+                      (jump_type == 2'b10) | is_mult | is_div;
     assign uses_rs2 = is_alu_reg | (store_type != 2'b00) |
                       (branch_type != 3'b000) | is_mult | is_div;
 
@@ -428,6 +428,11 @@ module CPU_pipeline #(
             idex_is_mult   <= 1'b0;
             idex_is_div    <= 1'b0;
         end
+        else if (idex_hold) begin           // freeze: hold the blocked op
+            // nothing changes -- even if idex_flush is high this cycle: the
+            // instruction sitting in EX is the redirect source itself (JAL/JALR),
+            // so its EX/MEM hand-off (and link write) must not be killed.
+        end
         else if (idex_flush) begin          // redirect: kill the wrong-path op
             idex_valid     <= 1'b0;
             idex_mem_read  <= 1'b0;
@@ -436,9 +441,6 @@ module CPU_pipeline #(
             idex_is_csr    <= 1'b0;
             idex_is_mult   <= 1'b0;
             idex_is_div    <= 1'b0;
-        end
-        else if (idex_hold) begin           // freeze: hold the blocked op
-            // nothing changes
         end
         else if (idex_bubble) begin         // load-use: insert a bubble
             idex_valid     <= 1'b0;
@@ -540,12 +542,29 @@ module CPU_pipeline #(
     logic [31:0] div_result;
     // AI suggested bug fix cuz I couldn't figure this out :(
     logic div_pending;
-    assign div_start = idex_valid && idex_is_div && div_ready && !div_pending;
+    // A finished divide must not be re-issued while EX is frozen by another
+    // stall (mem fetch / fill): keep the result and block restart until EX moves on.
+    logic        div_done_hold;
+    logic [31:0] div_result_hold;
+    assign div_start = idex_valid && idex_is_div && div_ready && !div_pending && !div_done_hold;
     always_ff @(posedge clk)
     if (reset)            div_pending <= 0;
     else if (div_start)   div_pending <= 1;
     else if (div_done)    div_pending <= 0;
-    wire div_stall = idex_valid && idex_is_div && (!div_pending || !div_done);
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            div_done_hold   <= 1'b0;
+            div_result_hold <= 32'd0;
+        end
+        else if (!idex_hold) begin           // EX advances -> the div leaves EX
+            div_done_hold <= 1'b0;
+        end
+        else if (div_done) begin             // done but frozen: remember result
+            div_done_hold   <= 1'b1;
+            div_result_hold <= div_result;
+        end
+    end
+    wire div_stall = idex_valid && idex_is_div && !div_done_hold && (!div_pending || !div_done);
 
     m_division m_division_inst (
         .clk(clk), .reset_n(~reset),
@@ -658,7 +677,7 @@ module CPU_pipeline #(
     );
 
     assign ex_result =
-        idex_is_div  ? div_result :
+        idex_is_div  ? (div_done_hold ? div_result_hold : div_result) :
         idex_is_csr  ? csr_read_data :
         idex_is_mult ? mult_result :
                     alu_result;
@@ -670,8 +689,10 @@ module CPU_pipeline #(
             exmem_mem_write <= 1'b0;
             exmem_reg_write <= 1'b0;
         end
-        else if (exmem_hold && !div_stall) begin   // freeze-in-place (mem busy, etc.)
-            // nothing changes
+        else if (exmem_hold && (mem_stall_busy || if_fill_busy)) begin
+            // freeze-in-place: a MEM-stage SDRAM access / fetch fill is pending.
+            // Must take priority over div_stall: a DIV in EX while EX/MEM waits
+            // on SDRAM must NOT bubble EX/MEM, or the pending load/store is lost.
         end
         else begin
             // While the divider owns EX (div_stall) the EX result is not ready,

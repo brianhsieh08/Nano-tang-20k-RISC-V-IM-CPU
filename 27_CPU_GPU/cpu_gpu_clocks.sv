@@ -39,13 +39,15 @@ module cpu_gpu_clocks (
     output logic clk_ser,    // 126 MHz TMDS serialiser clock
     output logic clk_sdram,  // system PLL CLKOUTP, only used by the ODDR in the top
 
-    output logic rst_sys,    // clk_sys domain reset, active high
-    output logic rst_pix,    // clk_pix domain reset, active high
-    output logic pll_locked  // both PLLs locked
+    output logic rst_sys,     // clk_sys domain reset, active high
+    output logic rst_pix,     // clk_pix domain reset, active high
+    output logic pll_locked,  // both PLLs locked
+    output logic pll_ser_lock,  // serialiser PLL locked (pixel clock source)
+    output logic pll_sys_lock   // system PLL locked (CPU/SDRAM clock source)
 );
 
-    logic pll_ser_lock;
-    logic pll_sys_lock;
+    logic pll_ser_locked;
+    logic pll_sys_locked;
 
     // ------------------------------------------------------------------
     // Serialiser PLL: 126 MHz (unchanged from top_core.sv)
@@ -59,7 +61,7 @@ module cpu_gpu_clocks (
     ) u_pll_ser (
         .CLKIN    (clk_27m),
         .CLKOUT   (clk_ser),
-        .LOCK     (pll_ser_lock),
+        .LOCK     (pll_ser_locked),
         .CLKOUTP  (),
         .CLKOUTD  (),
         .CLKOUTD3 (),
@@ -89,15 +91,15 @@ module cpu_gpu_clocks (
     rPLL #(
         .FCLKIN      ("27"),
         .IDIV_SEL    (2),       // /3
-        .FBDIV_SEL   (6),       // x7  -> 63 MHz
-        .ODIV_SEL    (8),       // VCO = 504 MHz
+        .FBDIV_SEL   (4),       // x5  -> 45 MHz  (timing test; 54 MHz = FBDIV_SEL 5, 63 = 6)
+        .ODIV_SEL    (8),       // VCO = 360 MHz
         .DYN_DA_EN   ("true"),
         .DEVICE      ("GW2AR-18C")
     ) u_pll_sys (
         .CLKIN    (clk_27m),
         .CLKOUT   (clk_sys),
         .CLKOUTP  (clk_sdram),
-        .LOCK     (pll_sys_lock),
+        .LOCK     (pll_sys_locked),
         .CLKOUTD  (),
         .CLKOUTD3 (),
         .RESET    (1'b0),
@@ -118,29 +120,44 @@ module cpu_gpu_clocks (
         .DIV_MODE ("5")
     ) u_clkdiv (
         .HCLKIN (clk_ser),
-        .RESETN (pll_ser_lock),
+        .RESETN (pll_ser_locked),
         .CALIB  (1'b0),
         .CLKOUT (clk_pix)
     );
 
     // ------------------------------------------------------------------
-    // Reset synchronisers (same 3-stage structure as top_core.sv).
-    // Asynchronous assert, synchronous release per domain.
-    // ------------------------------------------------------------------
-    logic [3:0] rst_pix_sync;
-    always_ff @(posedge clk_pix or negedge pll_ser_lock) begin
-        if (!pll_ser_lock) rst_pix_sync <= 4'hF;
-        else               rst_pix_sync <= {rst_pix_sync[2:0], rst_req};
+    // Count pll_ser_locked stability on clk_sys (guaranteed running) to break
+    // the clk_pix <-> pll_ser_locked deadlock: CLKDIV needs pll_ser_locked to
+    // start clk_pix, but rst_pix needed clk_pix edges to deassert.
+    logic [3:0] pll_ser_stable_cnt;
+    always_ff @(posedge clk_sys or negedge pll_ser_locked) begin
+        if (!pll_ser_locked) pll_ser_stable_cnt <= 4'h0;
+        else if (pll_ser_stable_cnt != 4'hF) pll_ser_stable_cnt <= pll_ser_stable_cnt + 4'h1;
     end
-    assign rst_pix = rst_pix_sync[3];
+    // NOTE: use a continuous assign, NOT a declaration initializer.
+    // `logic x = expr;` at module scope is a one-time procedural init in SV,
+    // which slang elaborates as undriven (1'x) -> yosys folds rst_pix to const 1.
+    logic pll_ser_stable;
+    assign pll_ser_stable = &pll_ser_stable_cnt;
+
+    // rst_pix: asserted when pll_ser_locked low, released after stability count,
+    // synchronised to clk_pix domain.
+    logic [2:0] rst_pix_sync;
+    always_ff @(posedge clk_pix or negedge pll_ser_locked) begin
+        if (!pll_ser_locked) rst_pix_sync <= 3'b111;
+        else               rst_pix_sync <= {rst_pix_sync[1:0], ~pll_ser_stable | rst_req};
+    end
+    assign rst_pix = rst_pix_sync[2];
 
     logic [3:0] rst_sys_sync;
-    always_ff @(posedge clk_sys or negedge pll_sys_lock) begin
-        if (!pll_sys_lock) rst_sys_sync <= 4'hF;
+    always_ff @(posedge clk_sys or negedge pll_sys_locked) begin
+        if (!pll_sys_locked) rst_sys_sync <= 4'hF;
         else               rst_sys_sync <= {rst_sys_sync[2:0], rst_req};
     end
     assign rst_sys = rst_sys_sync[3];
 
-    assign pll_locked = pll_ser_lock & pll_sys_lock;
+    assign pll_locked   = pll_ser_locked & pll_sys_locked;
+    assign pll_ser_lock = pll_ser_locked;   // expose internal signal as output
+    assign pll_sys_lock = pll_sys_locked;   // expose internal signal as output
 
 endmodule

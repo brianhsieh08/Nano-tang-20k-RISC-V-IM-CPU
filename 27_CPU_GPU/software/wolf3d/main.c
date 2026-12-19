@@ -11,7 +11,7 @@
  *
  *  Game rules: game.c.  Drawing: render.c.  Input protocol: input.h.
  *  Controller: tools/pad_bridge.py.  Keyboard also works (any serial
- *  terminal): w/s walk, a/d turn, q/e strafe, space fire, r restart.
+ *  terminal): w/s walk, a/d strafe, arrow keys turn, space fire, r restart.
  * ==========================================================================*/
 #include "gpu.h"
 #include "game.h"
@@ -38,6 +38,33 @@ static void puts_(const char *s)
         putc_(*s++);
 }
 
+/* --- diagnostics: hex output for the per-16-frame status line ---------- */
+static void puthex(uint32_t v, int digits)
+{
+    static const char hx[] = "0123456789ABCDEF";
+
+    while (digits--)
+        putc_(hx[(v >> (digits * 4)) & 0xFu]);
+}
+
+/* "F u<underflow> s<status> r<rx_unread>"
+ *   u  display line underflow count, saturating (SYS_STATUS[15:8]); non-zero
+ *      means the scan-out did not get its framebuffer line in time
+ *   s  GPU_STATUS bits (1 busy, 2 error, 4 FIFO overflow); reading clears them
+ *   r  bytes sitting unread in the UART receive queue                        */
+static void status_line(void)
+{
+    uint32_t sy = gpu_sys();
+    uint32_t st = gpu_status();
+    uint32_t rs = REG32(GPU_RX_STATUS);
+
+    putc_('F');
+    putc_(' '); putc_('u'); puthex((sy >> 8) & 0xFFu, 2);
+    putc_(' '); putc_('s'); puthex(st & 7u, 1);
+    putc_(' '); putc_('r'); puthex((rs >> 16) & 0xFFFFu, 4);
+    putc_('\n');
+}
+
 static void wolf3d_main(void)
 {
     /* Wait until SDRAM init and both PLLs are up before touching the GPU. */
@@ -51,7 +78,7 @@ static void wolf3d_main(void)
 
     puts_("\n=== wolf3d ===\n");
     puts_("controller: py 27_CPU_GPU/tools/pad_bridge.py\n");
-    puts_("keyboard: w/s walk, a/d turn, q/e strafe, space fire, r restart\n");
+    puts_("keyboard: wasd move, arrow keys turn, space fire, r restart\n");
 
     render_init();
     in_init(&input);
@@ -62,10 +89,9 @@ static void wolf3d_main(void)
         int guard = 0, ticks, k;
         g_input_t in;
 
-        /* Frame-rate probe: one 'F' on the UART every 16 frames.  The PC
-         * times them (tools/fps_probe.py); costs one character per 16 frames. */
+        /* Frame-rate probe: one status line on the UART every 16 frames. */
         if ((++frame_no & 15u) == 0)
-            putc_('F');
+            status_line();
 
         /* 1. input: drain the queue (bounded, in case bytes keep arriving) */
         while (guard++ < 600 && (REG32(GPU_RX_STATUS) & RX_ST_VALID))

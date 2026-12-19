@@ -155,12 +155,23 @@ def listen_after_ack(ser, seconds: float) -> int:
     here instead.
     """
     print(f"listening for {seconds:g} s after the ack ...")
-    deadline = time.time() + seconds
+    t0 = time.time()
+    deadline = t0 + seconds
     data = bytearray()
+    stamps = []
+    import serial
+
     while time.time() < deadline:
-        chunk = ser.read(1)
+        try:
+            chunk = ser.read(1)
+        except (serial.SerialException, OSError) as exc:
+            print(f"device: serial link lost after the ack ({exc}) -- "
+                  f"{len(data)} byte(s) captured before it went away")
+            break
         if chunk:
             data += chunk
+            stamps.append(time.time() - t0)
+
 
     if not data:
         print("device: no application output in the listen window")
@@ -170,6 +181,9 @@ def listen_after_ack(ser, seconds: float) -> int:
     print(f"device: {len(data)} byte(s) after the ack")
     print(f"  text: {text!r}")
     print(f"  hex : {data.hex(' ')}")
+    if len(data) <= 40:
+        print("  arrivals (ms): "
+              + " ".join(f"{s * 1000:.1f}" for s in stamps))
     return 0
 
 

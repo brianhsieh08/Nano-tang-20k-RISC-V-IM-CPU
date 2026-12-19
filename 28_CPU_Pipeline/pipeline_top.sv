@@ -32,7 +32,6 @@
 //    1. Build:   bash 28_CPU_Pipeline/CPU_pipeline_build.sh
 //    2. Flash:   openFPGALoader -b tangnano20k 28_CPU_Pipeline/build/pipeline.fs
 //    3. Load app: python3 27_CPU_GPU/tools/send_program.py app.hex -p /dev/cu.usbserial-XXXX
-//  The app no longer has to fit in 4 KiB and no rebuild is needed to change it.
 // ============================================================================
 
 module pipeline_top #(
@@ -80,6 +79,10 @@ module pipeline_top #(
     logic [31:0] mem_rdata32;      // read data broadcast by sdram_ctrl
     logic        sdram_init_done;  // sdram_ctrl power-on init finished
 
+    // PLL lock status (exposed from cpu_gpu_clocks)
+    logic        pll_ser_lock;   // serialiser PLL locked -> pixel clock source
+    logic        pll_sys_lock;   // system PLL locked -> CPU/SDRAM clock source
+
     cpu_gpu_clocks u_clocks (
         .clk_27m   (clk),
         .rst_req   (btn_s1),
@@ -89,7 +92,9 @@ module pipeline_top #(
         .clk_sdram (clk_sdram),
         .rst_sys   (rst_sys),
         .rst_pix   (rst_pix),
-        .pll_locked(pll_locked)
+        .pll_locked(pll_locked),
+        .pll_ser_lock(pll_ser_lock),
+        .pll_sys_lock(pll_sys_lock)
     );
 
     // ======================================================================
@@ -172,7 +177,7 @@ module pipeline_top #(
     assign uart_data  = loader_tx_pending ? loader_tx_data : cpu_uart_data;
 
     uart_transmitter #(
-        .CLK_HZ (63_000_000),
+        .CLK_HZ (45_000_000),
         .BAUD   (115_200)
     ) u_uart_tx (
         .clk    (clk_sys),
@@ -184,7 +189,7 @@ module pipeline_top #(
     );
 
     button_input #(
-        .DEBOUNCE_CYCLES(630_000)
+        .DEBOUNCE_CYCLES(450_000)
     ) u_button (
         .clk           (clk_sys),
         .reset         (rst_sys),
@@ -202,7 +207,7 @@ module pipeline_top #(
     logic [15:0] uart_rx_level;
 
     uart_rx_fifo #(
-        .CLK_HZ(63_000_000),
+        .CLK_HZ(45_000_000),
         .BAUD  (115_200)
     ) u_uart_rx (
         .clk     (clk_sys),
@@ -475,16 +480,45 @@ module pipeline_top #(
     );
     /* verilator lint_on PINMISSING */
 
+    // Pixel clock heartbeat (diagnostic)
+    logic [23:0] pix_heartbeat;
+    always_ff @(posedge clk_pix) pix_heartbeat <= pix_heartbeat + 1'b1;
+
+    // Test pattern bypass: when test_pattern_en is high, output solid red
+    // to verify dvi_tx/TMDS independently of fb_line/vdp_video.
+    logic test_pattern_en;
+    assign test_pattern_en = 1'b0;  // set to 1'b1 to force red screen
+
+    logic [7:0] disp_r, disp_g, disp_b;
+    logic       disp_de, disp_hs, disp_vs;
+
+    always_comb begin
+        if (test_pattern_en) begin
+            disp_r = 8'hFF; disp_g = 8'h00; disp_b = 8'h00;  // solid red
+            disp_de = 1'b1;
+            disp_hs = vid_hs;
+            disp_vs = vid_vs;
+        end else begin
+            // vdp_video outputs are already 8-bit RGB888
+            disp_r = vid_r;
+            disp_g = vid_g;
+            disp_b = vid_b;
+            disp_de = vid_de;
+            disp_hs = vid_hs;
+            disp_vs = vid_vs;
+        end
+    end
+
     dvi_tx u_dvi (
         .clk_pix   (clk_pix),
         .clk_ser   (clk_ser),
         .rst       (rst_pix),
-        .r         (vid_r),
-        .g         (vid_g),
-        .b         (vid_b),
-        .de        (vid_de),
-        .hsync     (vid_hs),
-        .vsync     (vid_vs),
+        .r         (disp_r),
+        .g         (disp_g),
+        .b         (disp_b),
+        .de        (disp_de),
+        .hsync     (disp_hs),
+        .vsync     (disp_vs),
         .tmds_clk_p(tmds_clk_p),
         .tmds_clk_n(tmds_clk_n),
         .tmds_d_p  (tmds_d_p),
@@ -556,7 +590,7 @@ module pipeline_top #(
     /* verilator lint_on PINMISSING */
 
     sdram_ctrl #(
-        .CLK_HZ(63_000_000)
+        .CLK_HZ(45_000_000)
     ) u_sdram (
         .clk        (clk_sys),
         .rst        (rst_sys),
@@ -598,16 +632,20 @@ module pipeline_top #(
         .Q1 ()
     );
 
-    // ======================================================================
-    // 6. Debug LEDs (active low)
-    // ======================================================================
+    // Debug LEDs (active low)
+    // led[0] = pll_ser_lock (pixel clock PLL)  -- critical for HDMI
+    // led[1] = pll_sys_lock   (CPU/SDRAM PLL)   -- critical for CPU
+    // led[2] = pix_heartbeat[23]  (blinks if clk_pix is running) -- DIAGNOSTIC
+    // led[3] = app_ready
+    // led[4] = |layer_ctrl[1:0] GPU layer enable
+    // led[5] = button_pressed
     assign led = ~{
         button_pressed,     // led[5] CPU GPIO button pressed
         |layer_ctrl[1:0],   // led[4] GPU layer_ctrl enables the bitmap layer
         app_ready,          // led[3] image verified, CPU released
-        ~loader_fault,      // led[2] on = last transfer rejected
-        sdram_init_done,    // led[1] SDRAM initialisation finished
-        pll_locked          // led[0] both PLLs locked
+        pix_heartbeat[23],  // led[2] clk_pix heartbeat (blinks = pixel clock running)
+        pll_sys_lock,       // led[1] system PLL locked (CPU/SDRAM)
+        pll_ser_lock        // led[0] serialiser PLL locked (pixel clock)
     };
 
     /* verilator lint_off UNUSEDSIGNAL */
